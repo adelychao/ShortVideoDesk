@@ -241,6 +241,7 @@ class TaskRecord:
     created_at: datetime
     updated_at: datetime
     steps: list[StepRecord] = field(default_factory=list)
+    main_workflow_elapsed_seconds: int | None = None
 
 
 @dataclass(frozen=True)

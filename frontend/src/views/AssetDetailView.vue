@@ -30,6 +30,7 @@ const taskId = computed(() => typeof route.params.taskId === 'string' ? route.pa
 const detail = ref<TaskDetail | null>(null)
 const taskDurationNow = ref(Date.now())
 const stepDetailsExpanded = ref(false)
+const modelRunDisclosure = ref<HTMLDetailsElement | null>(null)
 const titleExpanded = ref(false)
 const descriptionExpanded = ref(false)
 const activeDetailTab = ref<DetailTab>('files')
@@ -42,6 +43,26 @@ const collectedCommentCount = computed(() => {
 const commentAnalysisStep = computed(() => [...(detail.value?.task.steps ?? [])].reverse().find(step => step.kind === 'analyze_comments'))
 const hasCommentAnalysis = computed(() => (detail.value?.artifacts ?? []).some(item => item.kind === 'comment_analysis_json'))
 const commentAnalysisRevision = computed(() => (detail.value?.artifacts ?? []).filter(item => item.kind === 'comment_analysis_json').sort((a, b) => b.created_at.localeCompare(a.created_at) || b.version - a.version)[0]?.id ?? '')
+const modelRunGroups = computed(() => {
+  const groups = new Map<string, { id: string; label: string; step: TaskStep | null; runs: TaskDetail['model_runs'] }>()
+  const steps = new Map((detail.value?.task.steps ?? []).map(step => [step.id, step]))
+  for (const run of detail.value?.model_runs ?? []) {
+    const key = run.step_id ?? 'unassigned'
+    let group = groups.get(key)
+    if (!group) {
+      const step = run.step_id ? steps.get(run.step_id) ?? null : null
+      group = { id: key, label: step ? stepLabels[step.kind] ?? step.kind : modelRunOperationLabel(run), step, runs: [] }
+      groups.set(key, group)
+    }
+    group.runs.push(run)
+  }
+  return [...groups.values()]
+})
+const modelRunOverview = computed(() => {
+  const runs = detail.value?.model_runs ?? []
+  const outcomes = modelRunOutcomeSummary(runs)
+  return [`${runs.length} 次调用`, outcomes].filter(Boolean).join(' · ')
+})
 const commentSourceUrl = computed(() => {
   const asset = detail.value?.asset
   if (asset?.platform === 'douyin' && /^\d{1,30}$/.test(asset.source_id ?? '')) return 'https://www.douyin.com/video/' + asset.source_id
@@ -163,16 +184,13 @@ function formatTaskDuration(totalSeconds: number): string {
   if (minutes) return `${minutes} 分 ${seconds} 秒`
   return `${seconds} 秒`
 }
-const taskDurationLabel = computed(() => {
-  const task = detail.value?.task
-  if (!task || !['running', 'completed'].includes(task.status)) return ''
-  const stepStartTimes = task.steps
-    .map((step) => Date.parse(step.started_at ?? ''))
-    .filter((timestamp) => Number.isFinite(timestamp))
-  const startedAt = stepStartTimes.length ? Math.min(...stepStartTimes) : Date.parse(task.created_at)
-  const finishedAt = task.status === 'completed' ? Date.parse(task.updated_at) : taskDurationNow.value
-  if (!Number.isFinite(startedAt) || !Number.isFinite(finishedAt)) return ''
-  return formatTaskDuration(Math.max(0, Math.floor((finishedAt - startedAt) / 1000)))
+const mainWorkflowDurationLabel = computed(() => {
+  const timing = detail.value?.main_workflow_timing
+  if (!timing) return ''
+  if (timing.elapsed_seconds !== null) return formatTaskDuration(timing.elapsed_seconds)
+  const startedAt = Date.parse(timing.running_since ?? '')
+  if (!Number.isFinite(startedAt)) return ''
+  return formatTaskDuration(Math.max(0, Math.floor((taskDurationNow.value - startedAt) / 1000)))
 })
 const taskProgressHelp = computed(() => {
   const message = activeOcrStep.value?.message ?? ''
@@ -582,7 +600,8 @@ async function createArticleFromScriptArtifact(artifact: TaskArtifact): Promise<
 function statusLabel(value: string): string {
   const labels: Record<string, string> = {
     queued: '排队中', running: '处理中', interrupted: '已中断', completed: '已完成',
-    partial: '部分完成', failed: '失败', blocked: '受阻', cancelled: '已取消', awaiting_authorization: '等待继续',
+    partial: '部分完成', failed: '失败', blocked: '受阻', cancelled: '已取消', skipped: '已跳过',
+    pending: '等待中', awaiting_authorization: '等待继续',
   }
   return labels[value] ?? '未知状态'
 }
@@ -633,17 +652,195 @@ function textArtifactLabel(artifact: TaskDetail['artifacts'][number]): string {
   return '画面文字识别（OCR）'
 }
 
-function modelUsage(run: TaskDetail['model_runs'][number]): string {
-  const tokens = [run.usage.input_tokens, run.usage.output_tokens]
-    .map((value) => typeof value === 'number' ? value : null)
-  if (tokens[0] === null && tokens[1] === null) return '服务商未返回用量'
-  return `输入 ${tokens[0] ?? '未知'} token · 输出 ${tokens[1] ?? '未知'} token`
+function modelRunOutcomeKey(run: TaskDetail['model_runs'][number]): string {
+  if (run.error_code === 'provider_timeout') return 'timeout'
+  if (run.status === 'completed') return 'completed'
+  if (run.status === 'running') return 'running'
+  if (run.status === 'interrupted') return 'interrupted'
+  if (run.status === 'cancelled') return 'cancelled'
+  if (run.status === 'failed') return 'failed'
+  return 'unknown'
 }
 
-function clientRequestId(run: TaskDetail['model_runs'][number]): string | null {
-  const detail = run.usage.input_detail
-  if (!detail || typeof detail !== 'object' || Array.isArray(detail)) return null
-  const id = (detail as Record<string, unknown>).client_request_id
+function modelRunStatusLabel(run: TaskDetail['model_runs'][number]): string {
+  const labels: Record<string, string> = {
+    completed: '模型已返回', running: '处理中', timeout: '超时，结果未知',
+    failed: '调用失败', interrupted: '已中断', cancelled: '已取消', unknown: '状态未知',
+  }
+  return labels[modelRunOutcomeKey(run)] ?? '状态未知'
+}
+
+function modelRunOutcomeSummary(runs: TaskDetail['model_runs']): string {
+  const labels: Record<string, string> = {
+    completed: '次已返回', running: '次处理中', timeout: '次超时', failed: '次失败',
+    interrupted: '次中断', cancelled: '次取消', unknown: '次状态未知',
+  }
+  const counts = new Map<string, number>()
+  for (const run of runs) {
+    const outcome = modelRunOutcomeKey(run)
+    counts.set(outcome, (counts.get(outcome) ?? 0) + 1)
+  }
+  return ['completed', 'running', 'timeout', 'failed', 'interrupted', 'cancelled', 'unknown']
+    .filter(outcome => counts.has(outcome))
+    .map(outcome => `${counts.get(outcome)} ${labels[outcome]}`)
+    .join(' · ')
+}
+
+function modelRunProviderLabel(providerId: string): string {
+  const labels: Record<string, string> = {
+    doubao_cli: '豆包 CLI', deepseek: 'DeepSeek', zhipu: '智谱 AI',
+  }
+  return labels[providerId] ?? '模型服务'
+}
+
+function modelRunOperationLabel(run: TaskDetail['model_runs'][number]): string {
+  const operation = modelRunInputDetail(run).operation
+  if (operation === 'article_from_final_script') return '根据定稿生成文章'
+  if (operation === 'article_from_pasted_script') return '根据文案生成文章'
+  return '其他模型调用'
+}
+
+function modelRunDuration(run: TaskDetail['model_runs'][number]): string | null {
+  const started = Date.parse(run.created_at)
+  const finished = run.finished_at ? Date.parse(run.finished_at) : run.status === 'running' ? taskDurationNow.value : NaN
+  if (!Number.isFinite(started) || !Number.isFinite(finished) || finished < started) return null
+  return formatDuration((finished - started) / 1000)
+}
+
+function modelRunErrorMessage(run: TaskDetail['model_runs'][number]): string | null {
+  if (!run.error_code) return null
+  const messages: Record<string, string> = {
+    provider_not_configured: '尚未配置有效的模型凭据。',
+    unsupported_capability: '当前模型不支持这个处理步骤。',
+    invalid_input: '提交给模型的材料格式无效。',
+    authentication_failed: '模型服务凭据无效或已失效。',
+    rate_limited: '模型服务暂时达到请求限制，请稍后再试。',
+    request_rejected: '模型服务拒绝了本次请求，请检查材料或模型配置。',
+    payload_too_large: '单段材料超过模型服务的大小限制。',
+    provider_unavailable: '模型服务暂时不可用，请稍后再试。',
+    provider_timeout: '请求超时，无法确认服务端是否完成处理。',
+    provider_network_error: '无法连接模型服务，请检查网络后再试。',
+    invalid_provider_response: '模型服务返回了无法识别的结果。',
+    doubao_cli_not_installed: '未检测到可运行的豆包 CLI。',
+    doubao_cli_unsupported: '当前豆包 CLI 版本不受支持。',
+    doubao_not_logged_in: '豆包 CLI 尚未登录或登录已失效。',
+    doubao_model_unavailable: '所选豆包模型不属于当前登录账号。',
+    doubao_cli_busy: '豆包 CLI 正忙，请稍后再试。',
+    doubao_interaction_required: '豆包 CLI 请求人工确认，本步骤已停止。',
+    model_call_failed: '模型调用未完成，可在技术信息中查看错误分类。',
+    provider_error: '模型服务未能完成本次调用。',
+    cancelled: '本次模型调用已取消。',
+    step_skipped: '本步骤已跳过。',
+  }
+  return messages[run.error_code] ?? '模型调用未完成，可在技术信息中查看错误分类。'
+}
+
+function modelRunStepMessage(step: TaskStep): string {
+  return (step.message ?? '')
+    .replace(/generated artifact size is invalid/g, '生成的产物大小无效')
+    .replace(/^评论分析部分完成[：:]\s*/, '')
+}
+
+function modelRunNumber(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Number(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return null
+}
+
+function modelRunUsage(run: TaskDetail['model_runs'][number]): string | null {
+  const usage = run.usage
+  const inputTokens = modelRunNumber(usage.input_tokens)
+  const outputTokens = modelRunNumber(usage.output_tokens)
+  const audioSeconds = modelRunNumber(usage.audio_seconds)
+  const imageCount = modelRunNumber(usage.image_count)
+  const parts: string[] = []
+  if (inputTokens !== null || outputTokens !== null) {
+    parts.push(`输入 ${inputTokens ?? '未知'} token · 输出 ${outputTokens ?? '未知'} token`)
+  }
+  if (audioSeconds !== null) parts.push(`音频 ${formatDuration(audioSeconds)}`)
+  if (imageCount !== null) parts.push(`图片 ${imageCount} 张`)
+  return parts.length ? parts.join(' · ') : null
+}
+
+function modelRunCost(run: TaskDetail['model_runs'][number]): string | null {
+  const cost = run.cost
+  if (!cost || cost.known !== true) return null
+  const amount = modelRunNumber(cost.amount)
+  if (amount === null) return null
+  const currency = cost.currency === 'CNY' ? '¥' : typeof cost.currency === 'string' ? `${cost.currency} ` : ''
+  const displayAmount = amount.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 10, useGrouping: false })
+  return `费用 ${currency}${displayAmount}`
+}
+
+function modelRunInputDetail(run: TaskDetail['model_runs'][number]): Record<string, unknown> {
+  const value = run.usage.input_detail
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function modelArtifactLabel(id: string): string {
+  const artifact = detail.value?.artifacts.find(item => item.id === id)
+  if (!artifact) return '任务材料'
+  if (artifact.kind === 'note' && artifact.metadata.scope === 'comments') return '评论资料'
+  if (artifact.kind === 'comment_analysis_json') return '评论分析结果'
+  if (artifact.kind === 'transcript') return '原始转写'
+  if (artifact.kind === 'transcript_draft') return '转写校对稿'
+  if (artifact.kind === 'video') return '视频素材'
+  if (artifact.kind === 'video_cover') return '视频封面'
+  if (artifact.kind === 'asr_audio_chunk') return '音频分片'
+  return artifact.name || '任务材料'
+}
+
+function formatClockSeconds(value: number): string {
+  const total = Math.max(0, Math.round(value))
+  const minutes = Math.floor(total / 60)
+  const seconds = total % 60
+  return `${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+}
+
+function modelRunInputSummary(run: TaskDetail['model_runs'][number]): string {
+  const input = modelRunInputDetail(run)
+  const sources = [...new Set(run.artifact_ids.map(modelArtifactLabel))]
+  const details: string[] = []
+  const commentCount = modelRunNumber(input.comment_count)
+  const batchIndex = modelRunNumber(input.batch_index)
+  const batchCount = modelRunNumber(input.batch_count)
+  const frameCount = modelRunNumber(input.frame_count)
+  const chunkIndex = modelRunNumber(input.chunk_index)
+  const chunkCount = modelRunNumber(input.chunk_count)
+
+  if (commentCount !== null) details.push(`${commentCount} 条评论`)
+  if (batchIndex !== null && batchCount !== null) details.push(`第 ${batchIndex}/${batchCount} 批`)
+  if (frameCount !== null) details.push(`${frameCount} 帧画面`)
+  if (chunkIndex !== null && chunkCount !== null) {
+    const start = modelRunNumber(input.start_seconds)
+    const end = modelRunNumber(input.end_seconds)
+    const kind = start !== null && end !== null ? '音频' : '内容'
+    const timeRange = start !== null && end !== null ? ` · ${formatClockSeconds(start)}–${formatClockSeconds(end)}` : ''
+    details.push(`第 ${chunkIndex}/${chunkCount} 段${kind}${timeRange}`)
+  }
+  if (Array.isArray(input.style_names)) {
+    const names = input.style_names.filter((value): value is string => typeof value === 'string' && value.trim().length > 0)
+    if (names.length) details.push(`风格：${names.join('、')}`)
+  }
+  if (Array.isArray(input.reference_documents) && input.reference_documents.length) {
+    details.push(`${input.reference_documents.length} 份参考资料`)
+  }
+  if (Array.isArray(input.sampled_at_seconds) && input.sampled_at_seconds.length) {
+    const samples = input.sampled_at_seconds
+      .map(modelRunNumber)
+      .filter((value): value is number => value !== null)
+      .slice(0, 4)
+      .map(formatClockSeconds)
+    if (samples.length) details.push(`画面采样 ${samples.join('、')}${input.sampled_at_seconds.length > samples.length ? '…' : ''}`)
+  }
+  return [...sources, ...details].join(' · ') || '任务材料'
+}
+
+function modelRunClientRequestId(run: TaskDetail['model_runs'][number]): string | null {
+  const id = modelRunInputDetail(run).client_request_id
   return typeof id === 'string' && id ? id : null
 }
 
@@ -767,6 +964,8 @@ async function retryStep(
   ocrAction?: 'continue' | 'restart',
   transcriptionAuthorized = false,
   downloadQuality?: '720p',
+  knowledgeCardCliAuthorized = false,
+  textAiCliAuthorized = knowledgeCardCliAuthorized,
 ): Promise<void> {
   if (!detail.value || actionBusy.value) return
   const id = detail.value.task.id
@@ -775,7 +974,7 @@ async function retryStep(
   actionBusy.value = true
   actionError.value = ''
   try {
-    const result = await api.retryStep(id, stepId, ocrAction, transcriptionAuthorized, downloadQuality)
+    const result = await api.retryStep(id, stepId, ocrAction, transcriptionAuthorized, downloadQuality, knowledgeCardCliAuthorized, textAiCliAuthorized)
     if (sequence !== requestSequence || id !== taskId.value) return
     detail.value = result
     schedulePoll()
@@ -784,6 +983,16 @@ async function retryStep(
   } finally {
     if (sequence === requestSequence && id === taskId.value) actionBusy.value = false
   }
+}
+
+async function showModelRuns(): Promise<void> {
+  stepDetailsExpanded.value = true
+  await nextTick()
+  const disclosure = modelRunDisclosure.value
+  if (!disclosure) return
+  disclosure.open = true
+  await nextTick()
+  disclosure.scrollIntoView({ behavior: 'smooth', block: 'center' })
 }
 
 async function startCommentAnalysis(options: CommentAnalysisOptions, previewRevision: string): Promise<void> {
@@ -1371,7 +1580,7 @@ onBeforeUnmount(pauseTab)
               <span class="task-progress-state-copy">
                 <span class="task-progress-state-heading">
                   <strong>{{ detail.task.status === 'completed' ? '全部步骤已完成' : currentStepLabel }}</strong>
-                  <span v-if="taskDurationLabel" class="task-progress-state-duration">任务总历时：{{ taskDurationLabel }}</span>
+                  <span v-if="mainWorkflowDurationLabel" class="task-progress-state-duration">主流程历时 {{ mainWorkflowDurationLabel }}</span>
                 </span>
                 <span v-if="detail.task.status === 'completed'">暂无运行步骤</span>
                 <span v-else-if="taskNeedsAttention">请检查步骤与停止原因</span>
@@ -1399,24 +1608,51 @@ onBeforeUnmount(pauseTab)
           <p v-if="taskActive" class="task-progress-help">{{ taskProgressHelp }}</p>
         </div>
         <div id="task-steps" class="task-step-disclosure" :hidden="!stepDetailsExpanded">
-          <TaskSteps :task="detail.task" :artifacts="detail.artifacts" :consents="detail.consents" :model-runs="detail.model_runs" :transcription-config="detail.transcription_config" :comment-state="commentState" :busy="actionBusy" @retry="retryStep" @skip="skipStep" @reauthorize-comments="authorizeCommentAnalysis" />
-          <details v-if="detail.model_runs.length" class="model-run-disclosure">
-            <summary id="model-runs-title">云端模型调用记录 · {{ detail.model_runs.length }}</summary>
-            <ul class="model-run-list">
-              <li v-for="run in detail.model_runs" :key="run.id" class="model-run-item">
-                <div class="panel-foot">
-                  <strong>{{ run.provider_id }} · {{ run.model_id }}</strong>
-                  <span class="status-badge" :class="statusClass(run.status)">{{ run.error_code === 'provider_timeout' ? '超时（结果未知）' : run.status === 'completed' ? '已返回' : run.status === 'running' ? '处理中' : run.status === 'failed' ? '失败' : run.status }}</span>
+          <TaskSteps :task="detail.task" :artifacts="detail.artifacts" :consents="detail.consents" :model-runs="detail.model_runs" :text-ai-execution="detail.text_ai_execution" :knowledge-card-execution="detail.knowledge_card_execution" :transcription-config="detail.transcription_config" :comment-state="commentState" :busy="actionBusy" @retry="retryStep" @skip="skipStep" @reauthorize-comments="authorizeCommentAnalysis" @view-model-runs="showModelRuns" />
+          <details v-if="detail.model_runs.length" ref="modelRunDisclosure" class="model-run-disclosure">
+            <summary id="model-runs-title">模型调用记录 · {{ modelRunOverview }}</summary>
+            <p class="model-run-note">只显示服务商已返回的用量数据；实际费用请以服务商账单为准。</p>
+            <div class="model-run-groups">
+              <details v-for="group in modelRunGroups" :key="group.id" class="model-run-group" :open="group.runs.length === 1">
+                <summary class="model-run-group-summary">
+                  <strong>{{ group.label }}</strong>
+                  <span>{{ group.runs.length }} 次调用 · {{ modelRunOutcomeSummary(group.runs) }}</span>
+                </summary>
+                <div v-if="group.step && group.step.status !== 'completed'" class="model-run-step-result" :class="statusClass(group.step.status)">
+                  <strong>步骤结果：{{ statusLabel(group.step.status) }}</strong>
+                  <span v-if="group.step.message">{{ modelRunStepMessage(group.step) }}</span>
                 </div>
-                <p class="helper">材料产物 ID：<code>{{ run.artifact_ids.join('、') || '无' }}</code></p>
-                <p class="helper">{{ modelUsage(run) }} · 费用未知</p>
-                <p class="helper">请求时间：{{ formatDate(run.created_at) }}<template v-if="run.finished_at"> · 记录结束：{{ formatDate(run.finished_at) }}</template></p>
-                <p v-if="clientRequestId(run)" class="helper">客户端请求 ID：<code>{{ clientRequestId(run) }}</code>（仅为本地生成，不能证明服务端已收到或完成）</p>
-                <p v-if="run.request_id" class="helper">服务商请求 ID：<code>{{ run.request_id }}</code></p>
-                <p v-else-if="run.error_code === 'provider_timeout'" class="helper">未取得服务商请求 ID；无法从本地记录确认服务商是否处理或计费。</p>
-                <p v-if="run.error_code" class="helper">错误分类：<code>{{ run.error_code }}</code></p>
-              </li>
-            </ul>
+                <ul class="model-run-list">
+                  <li v-for="(run, index) in group.runs" :key="run.id" class="model-run-item">
+                    <div class="model-run-item-head">
+                      <div class="model-run-item-title">
+                        <strong>{{ modelRunProviderLabel(run.provider_id) }}</strong>
+                        <span>第 {{ index + 1 }} 次调用</span>
+                      </div>
+                      <span class="status-badge" :class="statusClass(run.status)">{{ modelRunStatusLabel(run) }}</span>
+                    </div>
+                    <p class="model-run-meta">输入：{{ modelRunInputSummary(run) }}</p>
+                    <p v-if="modelRunDuration(run)" class="model-run-meta">耗时：{{ modelRunDuration(run) }}</p>
+                    <p v-if="modelRunUsage(run)" class="model-run-meta">用量：{{ modelRunUsage(run) }}</p>
+                    <p v-if="modelRunCost(run)" class="model-run-meta">{{ modelRunCost(run) }}</p>
+                    <p v-if="modelRunErrorMessage(run)" class="model-run-error">{{ modelRunErrorMessage(run) }}</p>
+                    <details class="model-run-technical">
+                      <summary>技术信息</summary>
+                      <dl>
+                        <div><dt>服务商</dt><dd><code>{{ run.provider_id }}</code></dd></div>
+                        <div><dt>模型</dt><dd><code>{{ run.model_id }}</code></dd></div>
+                        <div v-if="run.request_id"><dt>服务商请求 ID</dt><dd><code>{{ run.request_id }}</code></dd></div>
+                        <div v-if="modelRunClientRequestId(run)"><dt>本地请求 ID</dt><dd><code>{{ modelRunClientRequestId(run) }}</code>（本地生成，不能证明服务端已收到或完成）</dd></div>
+                        <div v-if="run.artifact_ids.length"><dt>关联产物 ID</dt><dd><code>{{ run.artifact_ids.join('、') }}</code></dd></div>
+                        <div v-if="run.error_code"><dt>错误分类</dt><dd><code>{{ run.error_code }}</code></dd></div>
+                        <div><dt>请求时间</dt><dd>{{ formatDate(run.created_at) }}</dd></div>
+                        <div v-if="run.finished_at"><dt>结束时间</dt><dd>{{ formatDate(run.finished_at) }}</dd></div>
+                      </dl>
+                    </details>
+                  </li>
+                </ul>
+              </details>
+            </div>
           </details>
         </div>
       </section>
@@ -1635,7 +1871,7 @@ onBeforeUnmount(pauseTab)
           </div>
 
           <div id="detail-panel-comments" v-show="activeDetailTab === 'comments'" class="detail-tab-stack" role="tabpanel" aria-labelledby="detail-tab-comments" tabindex="0">
-            <CommentInsights v-if="detail.task.steps.some((step) => step.kind === 'comments') || hasCommentAnalysis" :task-id="detail.task.id" :transcript-artifact-id="scriptTranscriptSource?.id ?? ''" :source-url="commentSourceUrl" :active="activeDetailTab === 'comments'" :has-analysis="hasCommentAnalysis" :analysis-revision="commentAnalysisRevision" :analysis-step="commentAnalysisStep" :clock-now="taskDurationNow" :task-status="detail.task.status" :collected-count="collectedCommentCount" :comment-state="commentState" :busy="actionBusy" @update:selected-comment-ids="selectedCommentIds = $event" @merged="loadTask(false)" @start-analysis="startCommentAnalysis" @retry-analysis="retryStep" @open-scripts="activeDetailTab = 'scripts'">
+            <CommentInsights v-if="detail.task.steps.some((step) => step.kind === 'comments') || hasCommentAnalysis" :task-id="detail.task.id" :transcript-artifact-id="scriptTranscriptSource?.id ?? ''" :source-url="commentSourceUrl" :active="activeDetailTab === 'comments'" :has-analysis="hasCommentAnalysis" :analysis-revision="commentAnalysisRevision" :analysis-step="commentAnalysisStep" :clock-now="taskDurationNow" :task-status="detail.task.status" :text-ai-execution="detail.text_ai_execution" :collected-count="collectedCommentCount" :comment-state="commentState" :busy="actionBusy" @update:selected-comment-ids="selectedCommentIds = $event" @merged="loadTask(false)" @start-analysis="startCommentAnalysis" @retry-analysis="retryStep" @open-scripts="activeDetailTab = 'scripts'">
               <template #raw-comments="{ active }"><CommentList :task-id="detail.task.id" :active="active" @update:state="commentState = $event" /></template>
             </CommentInsights>
             <section v-if="!detail.task.steps.some((step) => step.kind === 'comments') && !detail.artifacts.some((artifact) => artifact.kind === 'comment_analysis_json')" class="panel panel-pad" role="status">
@@ -1644,7 +1880,7 @@ onBeforeUnmount(pauseTab)
           </div>
 
           <div id="detail-panel-scripts" v-show="activeDetailTab === 'scripts'" class="detail-tab-stack" role="tabpanel" aria-labelledby="detail-tab-scripts" tabindex="0">
-            <ScriptEditor ref="scriptEditor" :task-id="detail.task.id" :artifacts="detail.artifacts" :selected-comment-ids="selectedCommentIds" :can-regenerate="canRegenerateScripts" :regeneration-unavailable-reason="scriptRegenerationUnavailableReason" :regeneration-target="scriptRegenerationTarget" @updated="loadTask(false)" />
+            <ScriptEditor ref="scriptEditor" :task-id="detail.task.id" :artifacts="detail.artifacts" :text-ai-execution="detail.text_ai_execution" :selected-comment-ids="selectedCommentIds" :can-regenerate="canRegenerateScripts" :regeneration-unavailable-reason="scriptRegenerationUnavailableReason" :regeneration-target="scriptRegenerationTarget" @updated="loadTask(false)" />
             <section v-if="!detail.artifacts.some((artifact) => ['script', 'script_revision', 'final_script'].includes(artifact.kind)) && !detail.task.steps.some((step) => step.kind === 'generate_scripts')" class="panel panel-pad" role="status">
               <h2>暂无稿件</h2><p class="helper">口播稿生成后会在这里预览和编辑；有可用转写稿时，可从右侧重新生成。</p>
             </section>

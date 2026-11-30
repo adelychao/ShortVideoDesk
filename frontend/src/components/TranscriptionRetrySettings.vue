@@ -239,7 +239,7 @@ onMounted(() => {
         <p v-else-if="capabilityUnsupported" class="transcription-error" role="alert">模型目录确认该模型不支持音频转写，请填写 ASR 模型 ID。</p>
         <p v-else-if="capability?.status === 'verified'" class="transcription-hint" role="status">模型目录已确认支持 {{ capability.modalities.includes('audio') ? '音频' : '其他' }} 输入。</p>
         <p v-else-if="asrModelId.trim() && selectedProfile" class="transcription-warning" role="status">模型目录暂未确认此模型的音频能力；请核对服务商文档，调用仍可能被拒绝。</p>
-        <p v-if="!transcriptionProfiles.length && !profilesLoading" class="transcription-hint">没有可用的云端转写配置档。<RouterLink :to="{ name: 'settings', query: { tab: 'models' } }">前往模型设置</RouterLink></p>
+        <p v-if="!transcriptionProfiles.length && !profilesLoading" class="transcription-hint">没有可用的云端转写配置档。<RouterLink :to="{ name: 'settings', query: { tab: 'models' } }">前往云端模型设置</RouterLink></p>
       </template>
 
       <template v-else>
@@ -268,7 +268,7 @@ onMounted(() => {
           </select>
         </label>
         <p v-if="!localModelReady" class="transcription-warning" role="status">
-          本机转写尚未准备可用模型。<RouterLink :to="{ name: 'settings', query: { tab: 'models' } }">前往模型设置</RouterLink>
+          本机转写尚未准备可用模型。<RouterLink :to="{ name: 'settings', query: { tab: 'asr' } }">前往语音转写设置</RouterLink>
         </p>
       </template>
 

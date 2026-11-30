@@ -13,7 +13,9 @@ from ..credentials import CredentialStoreUnavailable
 from ..models import StepKind
 from ..model_profiles import task_model_settings, task_profile_api_key, transcription_step_settings
 from ..providers import ProviderError, UsageUnits, create_provider, get_provider_preset
-from ..runner import RunnerError, StepContext, TaskStepSkipped
+from ..knowledge_card_options import DOUBAO_CLI, TEXT_AI_STEPS, get_step_options
+from ..providers import doubao_cli
+from ..runner import RunnerError, StepContext, TaskCancelled, TaskStepSkipped
 
 
 T = TypeVar("T")
@@ -29,6 +31,16 @@ _USER_MESSAGES = {
     "provider_timeout": "模型请求超时；本次请求结果未知，请先查看调用记录再决定是否重试。",
     "provider_network_error": "无法连接到所选模型服务，请检查网络后再试。",
     "invalid_provider_response": "模型服务返回了无法识别的结果。",
+    "doubao_cli_not_installed": "未检测到可运行的豆包 CLI。请安装或修复官方 @bytedance/doubao-cli，然后刷新检测并重试。",
+    "doubao_cli_unsupported": "当前豆包 CLI 版本不受支持。请更新官方 CLI 后重试。",
+    "doubao_not_logged_in": "豆包 CLI 尚未登录或登录已失效。请在工作台的豆包登录区域完成扫码后重试。",
+    "doubao_model_unavailable": "所选豆包模型不属于当前登录账号；请刷新模型列表并重新保存默认模型。",
+    "doubao_cli_busy": "豆包 CLI 正忙，请稍后重试。",
+    "doubao_tasks_running": "豆包 CLI 正在执行任务，请结束后再退出登录。",
+    "doubao_logout_in_progress": "豆包正在退出登录，请稍后重试。",
+    "doubao_logout_failed": "豆包退出登录失败，请刷新状态后重试。",
+    "doubao_login_unknown": "无法确认豆包登录状态，请刷新状态后重试。",
+    "doubao_interaction_required": "豆包 CLI 请求了需要人工确认的工具操作，本任务已停止。请检查本步骤材料后重试。",
 }
 
 
@@ -57,6 +69,42 @@ def configured_provider_id(context: StepContext) -> str:
     if not isinstance(value, str) or get_provider_preset(value) is None:
         raise RunnerError("model_not_configured", "请先在本机设置中选择支持的模型服务商。")
     return value
+
+
+def configured_text_ai(context: StepContext) -> tuple[str, str]:
+    """Resolve the task's selected provider and model label for text AI steps."""
+    options = get_step_options(
+        context.repository.database,
+        context.task.id,
+        context.step.kind.value,
+        step_id=context.step.id,
+    )
+    if options["execution"] != DOUBAO_CLI:
+        return configured_provider_id(context), configured_model_id(context)
+    status = doubao_cli.get_doubao_cli_status()
+    status_name = status.get("status")
+    if status_name != "ready":
+        code = {
+            "not_installed": "doubao_cli_not_installed",
+            "unsupported": "doubao_cli_unsupported",
+            "not_logged_in": "doubao_not_logged_in",
+        }.get(str(status_name), "provider_unavailable")
+        raise RunnerError(code, _USER_MESSAGES.get(code, "豆包 CLI 当前不可用。"))
+    selected_model = options.get("model_id")
+    if isinstance(selected_model, str) and selected_model:
+        return DOUBAO_CLI, selected_model
+    if context.app_config is None:
+        raise RunnerError("model_not_configured", "豆包 CLI 模型配置不可用。")
+    settings = context.app_config.get_settings()
+    try:
+        model_id = doubao_cli.resolve_model_id(
+            settings.get("doubao_cli_model_id"),
+            doubao_cli.list_models(),
+        )
+    except ProviderError as exc:
+        code = getattr(exc, "code", "provider_unavailable")
+        raise RunnerError(code, _USER_MESSAGES.get(code, "豆包模型列表读取失败，请刷新后重试。")) from None
+    return "doubao_cli", model_id
 
 
 def authorized_model_call(
@@ -233,6 +281,114 @@ def authorized_model_call(
         raise RunnerError("model_call_failed", "模型调用失败；请查看本地调用记录后决定是否重试。") from None
 
 
+def authorized_doubao_cli_call(
+    context: StepContext,
+    *,
+    model_id: str,
+    input_artifact_ids: list[str],
+    operation: Callable[[], T],
+    input_detail: dict[str, object] | None = None,
+) -> T:
+    """Check the saved CLI authorization and record a local CLI run."""
+    if context.cancel_event.is_set():
+        raise TaskCancelled
+    if context.skip_event is not None and context.skip_event.is_set():
+        raise TaskStepSkipped
+    if context.step.kind.value not in TEXT_AI_STEPS and context.step.kind is not StepKind.ANALYZE_STRUCTURE:
+        raise RunnerError("model_input_missing", "豆包 CLI 当前不支持此任务步骤。", status_code=422)
+    if not input_artifact_ids or len(set(input_artifact_ids)) != len(input_artifact_ids):
+        raise RunnerError("model_input_missing", "豆包 CLI 没有可追溯的本次任务输入。", status_code=422)
+    options = get_step_options(
+        context.repository.database,
+        context.task.id,
+        context.step.kind.value,
+        step_id=context.step.id,
+    )
+    if options["execution"] != DOUBAO_CLI or not options["cli_authorized_at"]:
+        raise RunnerError("model_consent_required", "此任务没有确认向豆包 CLI 发送材料，未启动豆包。")
+
+    database = context.repository.database
+    required_ids = list(dict.fromkeys(input_artifact_ids))
+    placeholders = ",".join("?" for _ in required_ids)
+    with database.transaction(write=True) as connection:
+        step_row = connection.execute(
+            "SELECT kind, status FROM task_steps WHERE task_id = ? AND id = ?",
+            (context.task.id, context.step.id),
+        ).fetchone()
+        if step_row is None or step_row["kind"] != context.step.kind.value or step_row["status"] != "running":
+            raise RunnerError("step_state_changed", "任务步骤状态已变化，未启动豆包 CLI。")
+        rows = connection.execute(
+            f"SELECT id FROM artifacts WHERE task_id = ? AND id IN ({placeholders})",
+            (context.task.id, *required_ids),
+        ).fetchall()
+        if {str(row["id"]) for row in rows} != set(required_ids):
+            raise RunnerError("model_input_missing", "豆包 CLI 输入不属于本次任务，未发送任何材料。", status_code=422)
+        run_id = uuid.uuid4().hex
+        detail = dict(input_detail or {})
+        detail["client_request_id"] = run_id
+        usage_json = {
+            "input_tokens": None,
+            "audio_seconds": None,
+            "image_count": None,
+            "output_tokens": None,
+            "input_detail": detail,
+        }
+        connection.execute(
+            """INSERT INTO model_runs (
+                   id, task_id, step_id, provider_id, model_id, artifact_ids_json,
+                   request_id, usage_json, cost_json, status, error_code, created_at, finished_at
+               ) VALUES (?, ?, ?, 'doubao_cli', ?, ?, NULL, ?, ?, 'running', NULL, ?, NULL)""",
+            (
+                run_id,
+                context.task.id,
+                context.step.id,
+                model_id,
+                json.dumps(input_artifact_ids, separators=(",", ":")),
+                json.dumps(usage_json, ensure_ascii=False, separators=(",", ":")),
+                json.dumps({"currency": "CNY", "amount": None, "known": False}, separators=(",", ":")),
+                _utc_now_iso(),
+            ),
+        )
+
+    try:
+        response = operation()
+        cancelled = context.cancel_event.is_set()
+        skipped = context.skip_event is not None and context.skip_event.is_set()
+        request_id = getattr(response, "request_id", None)
+        usage = getattr(response, "usage", UsageUnits())
+        _finish_run(database, run_id, status="completed", request_id=request_id, usage=_usage_payload(usage, detail))
+        if cancelled:
+            raise TaskCancelled
+        if skipped:
+            raise TaskStepSkipped
+        return response
+    except TaskCancelled:
+        _finish_run(database, run_id, status="cancelled", error_code="cancelled")
+        raise
+    except TaskStepSkipped:
+        _finish_run(database, run_id, status="cancelled", error_code="step_skipped")
+        raise
+    except ProviderError as exc:
+        code = getattr(exc, "code", "provider_error")
+        if code in {"cancelled", "step_skipped"} or context.cancel_event.is_set() or (
+            context.skip_event is not None and context.skip_event.is_set()
+        ):
+            skipped = context.skip_event is not None and context.skip_event.is_set() and not context.cancel_event.is_set()
+            _finish_run(database, run_id, status="cancelled", error_code="step_skipped" if skipped else "cancelled")
+            if skipped:
+                raise TaskStepSkipped from None
+            raise TaskCancelled from None
+        _finish_run(database, run_id, status="failed", error_code=code)
+        raise RunnerError(code, _USER_MESSAGES.get(code, "豆包 CLI 调用失败，请查看本地运行记录后重试。")) from None
+    except Exception:
+        _finish_run(database, run_id, status="failed", error_code="model_call_failed")
+        if context.skip_event is not None and context.skip_event.is_set() and not context.cancel_event.is_set():
+            raise TaskStepSkipped from None
+        if context.cancel_event.is_set():
+            raise TaskCancelled from None
+        raise RunnerError("model_call_failed", "豆包 CLI 调用失败；请查看本地运行记录后决定是否重试。") from None
+
+
 def _usage_payload(usage: object, detail: dict[str, object]) -> dict[str, object]:
     raw = asdict(usage) if hasattr(usage, "__dataclass_fields__") else {}
     result: dict[str, object] = {"input_detail": detail}
@@ -272,4 +428,4 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-__all__ = ["authorized_model_call", "configured_model_id", "configured_provider_id"]
+__all__ = ["authorized_doubao_cli_call", "authorized_model_call", "configured_model_id", "configured_provider_id"]

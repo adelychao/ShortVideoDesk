@@ -7,8 +7,9 @@ import 'element-plus/es/components/checkbox/style/css'
 import 'element-plus/es/components/dialog/style/css'
 import 'element-plus/es/components/select/style/css'
 import { ApiError, api } from '../api/client'
+import doubaoLogo from '../assets/doubao-logo.jpg'
 import PlatformLogo from '../components/PlatformLogo.vue'
-import type { LocalAsrStatus, ModelCapabilityStatus, ModelProfile, ScriptStyleTemplate, SourcePreview, StepConsent, StepKind, TaskSummary, UploadReceipt, VideoPublishAccount } from '../api/types'
+import type { KnowledgeCardExecution, LocalAsrStatus, LocalDoubaoLoginState, LocalDoubaoStatus, ModelCapabilityStatus, ModelProfile, ScriptStyleTemplate, SourcePreview, StepConsent, StepKind, TaskSummary, UploadReceipt, VideoPublishAccount } from '../api/types'
 import LocalMediaUpload from '../components/LocalMediaUpload.vue'
 import StepSelector from '../components/StepSelector.vue'
 import { defaultCommentAnalysisOptions, validateCommentAnalysisOptions } from '../commentAnalysisOptions'
@@ -120,6 +121,142 @@ const modelProfilesLoading = ref(false)
 const modelProfilesError = ref('')
 const manuallySelectedModelProfileId = ref('')
 let modelCapabilityRequest = 0
+const textAiExecution = ref<KnowledgeCardExecution>('cloud_api')
+const hasSelectedTextAiSteps = computed(() => selectedSteps.value.some((step) => ['analyze_comments', 'knowledge_cards', 'generate_scripts'].includes(step)))
+const localDoubaoStatus = ref<LocalDoubaoStatus | null>(null)
+const localDoubaoStatusLoading = ref(false)
+const localDoubaoStatusError = ref('')
+let localDoubaoStatusRequest = 0
+const localDoubaoLoginState = ref<LocalDoubaoLoginState | null>(null)
+const localDoubaoLoginBusy = ref(false)
+const localDoubaoQrRefreshKey = ref(Date.now())
+const localDoubaoQrFailed = ref(false)
+let localDoubaoLoginTimer: number | undefined
+let localDoubaoLoginRequest = 0
+let localDoubaoLoginPollBusy = false
+const cloudStepLabels: Partial<Record<StepKind, string>> = {
+  transcribe: '语音转写', analyze_comments: '筛选评论', analyze_structure: '拆解内容结构',
+  knowledge_cards: '生成知识卡片', generate_scripts: '生成口播稿',
+}
+const selectedCloudStepLabels = computed(() => selectedCloudSteps.value.map((step) => cloudStepLabels[step] ?? step))
+
+async function refreshLocalDoubaoStatus(): Promise<void> {
+  const request = ++localDoubaoStatusRequest
+  localDoubaoStatusLoading.value = true
+  localDoubaoStatusError.value = ''
+  try {
+    const status = await api.getLocalDoubaoStatus()
+    if (request !== localDoubaoStatusRequest) return
+    localDoubaoStatus.value = status
+    if (status.status === 'ready') {
+      stopLocalDoubaoLoginPolling()
+      if (localDoubaoLoginState.value && localDoubaoLoginState.value.status !== 'idle' && localDoubaoLoginState.value.status !== 'ready') {
+        localDoubaoLoginState.value = {
+          status: 'ready', version: status.version, message: status.message, qr_available: false,
+        }
+      }
+      return
+    }
+    const loginState = await api.getLocalDoubaoLoginState()
+    if (request !== localDoubaoStatusRequest) return
+    applyLocalDoubaoLoginState(loginState)
+    if (isLocalDoubaoLoginActive(loginState.status)) startLocalDoubaoLoginPolling()
+  } catch (error) {
+    if (request === localDoubaoStatusRequest) {
+      localDoubaoStatus.value = null
+      localDoubaoStatusError.value = errorMessage(error)
+    }
+  } finally {
+    if (request === localDoubaoStatusRequest) localDoubaoStatusLoading.value = false
+  }
+}
+
+function isLocalDoubaoLoginActive(status: LocalDoubaoLoginState['status']): boolean {
+  return status === 'starting' || status === 'awaiting_scan'
+}
+
+function applyLocalDoubaoLoginState(state: LocalDoubaoLoginState): void {
+  if (state.qr_available && !localDoubaoLoginState.value?.qr_available) {
+    localDoubaoQrRefreshKey.value = Date.now()
+    localDoubaoQrFailed.value = false
+  }
+  localDoubaoLoginState.value = state
+}
+
+function startLocalDoubaoLoginPolling(): void {
+  if (localDoubaoLoginTimer !== undefined) return
+  const request = ++localDoubaoLoginRequest
+  localDoubaoLoginTimer = window.setInterval(() => {
+    if (localDoubaoLoginPollBusy || request !== localDoubaoLoginRequest) return
+    localDoubaoLoginPollBusy = true
+    void api.getLocalDoubaoLoginState().then(async (state) => {
+      if (request !== localDoubaoLoginRequest) return
+      applyLocalDoubaoLoginState(state)
+      if (state.status === 'ready') {
+        stopLocalDoubaoLoginPolling()
+        await refreshLocalDoubaoStatus()
+      } else if (!isLocalDoubaoLoginActive(state.status)) {
+        stopLocalDoubaoLoginPolling()
+      }
+    }).catch((error) => {
+      if (request === localDoubaoLoginRequest) {
+        localDoubaoLoginState.value = {
+          status: 'failed',
+          version: localDoubaoLoginState.value?.version ?? null,
+          message: errorMessage(error),
+          qr_available: false,
+        }
+        stopLocalDoubaoLoginPolling()
+      }
+    }).finally(() => {
+      localDoubaoLoginPollBusy = false
+    })
+  }, 1500)
+}
+
+function stopLocalDoubaoLoginPolling(): void {
+  localDoubaoLoginRequest += 1
+  localDoubaoLoginPollBusy = false
+  if (localDoubaoLoginTimer !== undefined) {
+    window.clearInterval(localDoubaoLoginTimer)
+    localDoubaoLoginTimer = undefined
+  }
+}
+
+async function startLocalDoubaoLogin(): Promise<void> {
+  if (localDoubaoLoginBusy.value) return
+  localDoubaoLoginBusy.value = true
+  localDoubaoStatusError.value = ''
+  try {
+    const state = await api.startLocalDoubaoLogin()
+    applyLocalDoubaoLoginState(state)
+    if (isLocalDoubaoLoginActive(state.status)) startLocalDoubaoLoginPolling()
+    else if (state.status === 'ready') await refreshLocalDoubaoStatus()
+  } catch (error) {
+    localDoubaoLoginState.value = {
+      status: 'failed',
+      version: localDoubaoStatus.value?.version ?? null,
+      message: errorMessage(error),
+      qr_available: false,
+    }
+  } finally {
+    localDoubaoLoginBusy.value = false
+  }
+}
+
+async function cancelLocalDoubaoLogin(): Promise<void> {
+  if (localDoubaoLoginBusy.value) return
+  localDoubaoLoginBusy.value = true
+  try {
+    const state = await api.cancelLocalDoubaoLogin()
+    applyLocalDoubaoLoginState(state)
+    stopLocalDoubaoLoginPolling()
+  } catch (error) {
+    localDoubaoStatusError.value = errorMessage(error)
+  } finally {
+    localDoubaoLoginBusy.value = false
+  }
+}
 
 function openStepSettings(kind: 'download' | 'comments' | 'ocr' | 'transcribe'): void {
   activeSettings.value = kind
@@ -160,7 +297,9 @@ function setOcrInterval(value: unknown): void {
 const archiveRootConfigured = computed(() => configState.health?.archive_root_configured ?? null)
 const selectedCloudSteps = computed(() => selectedSteps.value.filter((step) => [
   'transcribe', 'analyze_comments', 'analyze_structure', 'knowledge_cards', 'generate_scripts',
-].includes(step) && !(step === 'transcribe' && transcriptionMode.value === 'local')))
+].includes(step)
+  && !(step === 'transcribe' && transcriptionMode.value === 'local')
+  && !(['analyze_comments', 'knowledge_cards', 'generate_scripts'].includes(step) && textAiExecution.value === 'doubao_cli')))
 const selectedOcr = computed(() => selectedSteps.value.includes('ocr'))
 const selectedScriptStyles = computed(() => scriptStyleTemplates.value.filter((item) => item.enabled && scriptStyleIds.value.includes(item.id)))
 const selectedScriptReferencePaths = computed(() => [...new Set(selectedScriptStyles.value.flatMap((item) => item.reference_paths))])
@@ -203,7 +342,6 @@ const cloudModelName = computed(() => {
   if (selectedOcr.value && ocrMode.value === 'cloud') models.push(`OCR：${selectedModelProfile.value?.model_id || '未配置'}`)
   return [...new Set(models)].join('；') || '未配置'
 })
-
 function errorMessage(error: unknown): string {
   return error instanceof ApiError ? error.message : '本机工作台请求失败，请稍后重试。'
 }
@@ -270,6 +408,11 @@ watch(transcriptionMode, (mode) => {
   }
 })
 
+watch([textAiExecution, hasSelectedTextAiSteps], ([mode, selected]) => {
+  if (mode === 'doubao_cli' && selected) void refreshLocalDoubaoStatus()
+  else stopLocalDoubaoLoginPolling()
+})
+
 watch(() => [selectedModelProfile.value?.provider_id, selectedModelProfile.value?.model_id] as const, ([providerId, modelId], _previous, onCleanup) => {
   const request = ++modelCapabilityRequest
   textModelCapability.value = null
@@ -307,6 +450,20 @@ function clearSourceResult(): void {
   taskError.value = ''
   submitReminder.value = ''
   taskSuccess.value = null
+}
+
+function resetCollectionForm(): void {
+  sourceMode.value = 'url'
+  sourceText.value = ''
+  clearSourceResult()
+  selectedSteps.value = ['download']
+  scriptStyleIds.value = []
+  commentSortOrder.value = 'likes_desc'
+  allowFirstFrame.value = true
+  uploadReceipt.value = null
+  uploadBusy.value = false
+  uploadResetToken.value += 1
+  settingsDialogVisible.value = false
 }
 
 async function refreshPlatformAccounts(): Promise<void> {
@@ -400,6 +557,20 @@ async function submitTask(): Promise<void> {
     return
   }
 
+  if (hasSelectedTextAiSteps.value && textAiExecution.value === 'doubao_cli') {
+    if (localDoubaoStatusLoading.value) {
+      taskError.value = '正在检测豆包 CLI 状态，请稍后再创建任务。'
+    } else if (!localDoubaoStatus.value) {
+      taskError.value = '尚未取得豆包 CLI 状态，请刷新检测后再创建任务。'
+    } else if (localDoubaoStatus.value.status !== 'ready') {
+      taskError.value = localDoubaoStatus.value.message
+    }
+    if (taskError.value) {
+      submitReminder.value = taskError.value
+      return
+    }
+  }
+
   if (requiresCloudModel.value) {
     if (modelProfilesLoading.value) {
       taskError.value = '正在读取模型配置，请稍后再创建任务。'
@@ -447,10 +618,13 @@ async function submitTask(): Promise<void> {
         localDevice: configState.health?.local_asr_device ?? 'auto',
         platformAccessMode: 'anonymous',
         modelProfileId: requiresCloudModel.value ? selectedModelProfileId.value : undefined,
+        textAiExecution: hasSelectedTextAiSteps.value ? textAiExecution.value : 'cloud_api',
+        textAiCliAuthorized: hasSelectedTextAiSteps.value && textAiExecution.value === 'doubao_cli',
+        knowledgeCardExecution: hasSelectedTextAiSteps.value ? textAiExecution.value : 'cloud_api',
+        knowledgeCardCliAuthorized: hasSelectedTextAiSteps.value && textAiExecution.value === 'doubao_cli',
       })
+      resetCollectionForm()
       taskSuccess.value = createdTask
-      uploadReceipt.value = null
-      uploadResetToken.value += 1
       void router.push({ name: 'task-detail', params: { taskId: createdTask.task.id } })
     } catch (error) {
       taskError.value = errorMessage(error)
@@ -502,9 +676,12 @@ async function submitTask(): Promise<void> {
       platformAccessMode: platformAccessMode.value,
       platformAccountId: platformAccessMode.value === 'account' ? selectedPlatformAccountId.value : undefined,
       modelProfileId: requiresCloudModel.value ? selectedModelProfileId.value : undefined,
+      textAiExecution: hasSelectedTextAiSteps.value ? textAiExecution.value : 'cloud_api',
+      textAiCliAuthorized: hasSelectedTextAiSteps.value && textAiExecution.value === 'doubao_cli',
+      knowledgeCardExecution: hasSelectedTextAiSteps.value ? textAiExecution.value : 'cloud_api',
+      knowledgeCardCliAuthorized: hasSelectedTextAiSteps.value && textAiExecution.value === 'doubao_cli',
     })
-    sourceText.value = ''
-    clearSourceResult()
+    resetCollectionForm()
     taskSuccess.value = createdTask
     void router.push({ name: 'task-detail', params: { taskId: createdTask.task.id } })
   } catch (error) {
@@ -535,6 +712,9 @@ onActivated(() => {
   void loadCommentSettings()
   void loadModelProfiles()
   void loadScriptStyleTemplates()
+  if (textAiExecution.value === 'doubao_cli' && hasSelectedTextAiSteps.value) {
+    void refreshLocalDoubaoStatus()
+  }
 })
 </script>
 
@@ -551,7 +731,7 @@ onActivated(() => {
           </svg>
           <span class="source-tab-copy">
             <span class="source-tab-label">公开视频链接</span>
-            <span class="source-tab-description">粘贴抖音 / B 站分享链接</span>
+            <span class="source-tab-description">粘贴分享链接，自动下载视频</span>
           </span>
         </button>
         <button class="tab-button source-tab-button source-tab-button--file" type="button" role="tab" :aria-selected="sourceMode === 'file'" @click="switchSourceMode('file')">
@@ -561,7 +741,7 @@ onActivated(() => {
           </svg>
           <span class="source-tab-copy">
             <span class="source-tab-label">本地文件</span>
-            <span class="source-tab-description">选择视频或图片素材</span>
+            <span class="source-tab-description">选择文件，自动导入归档</span>
           </span>
           <svg class="source-tab-arrow" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
             <path d="M5 12h14m-6-6 6 6-6 6" />
@@ -577,7 +757,10 @@ onActivated(() => {
               <p>{{ sourceMode === 'url' ? '支持抖音、B 站、YouTube、TikTok、Instagram、Facebook、X 和 Reddit 的公开单条视频链接，也可粘贴包含链接的分享文案。YouTube 长视频可用；频道、合集、直播和登录后内容暂不支持。' : '直接使用所选的原文件，不会复制或移动；创建任务时校验后的副本写入归档目录。' }}</p>
             </div>
           </div>
-          <span class="quiet-pill">单条任务</span>
+          <div class="source-panel-actions">
+            <button v-if="sourceMode === 'url'" class="text-button" type="button" @click="openStepSettings('download')">下载设置</button>
+            <span class="quiet-pill">单条任务</span>
+          </div>
         </div>
 
           <div v-show="sourceMode === 'url'">
@@ -665,7 +848,7 @@ onActivated(() => {
           <div class="panel-head">
             <div class="panel-title-wrap">
               <span class="step-number" aria-hidden="true">02</span>
-              <div><h2 id="workbench-steps-title">选择处理步骤</h2><p>按需勾选，自动添加前置步骤。</p></div>
+              <div><h2 id="workbench-steps-title">选择处理步骤</h2><p>来源步骤自动执行，其余步骤按需勾选。</p></div>
             </div>
           </div>
           <StepSelector
@@ -675,6 +858,7 @@ onActivated(() => {
             :platform="sourcePreview?.platform"
             :model-configured="cloudModelConfigured"
             :text-model-configured="textModelConfigured"
+            :text-ai-execution="textAiExecution"
             :asr-model-configured="transcriptionConfigured"
             :transcription-summary="transcriptionSummary"
             :image-model-configured="ocrConfigured"
@@ -685,8 +869,56 @@ onActivated(() => {
             :script-style-templates-error="scriptStyleTemplatesError"
             @settings="openStepSettings"
           />
+          <section class="task-model-profile-panel knowledge-card-execution-panel" aria-labelledby="text-ai-execution-title">
+            <h3 id="text-ai-execution-title" class="form-label text-ai-execution-heading">文本 AI 执行方式</h3>
+            <div class="text-ai-execution-options" role="radiogroup" aria-labelledby="text-ai-execution-title">
+              <label class="text-ai-execution-card" :class="{ 'is-selected': textAiExecution === 'cloud_api' }">
+                <input v-model="textAiExecution" type="radio" name="text-ai-execution" value="cloud_api">
+                <span class="text-ai-execution-copy">
+                  <strong>云端模型 API</strong>
+                  <span class="text-ai-execution-description">通过云端 API 处理所选文本 AI 步骤</span>
+                </span>
+              </label>
+              <label class="text-ai-execution-card" :class="{ 'is-selected': textAiExecution === 'doubao_cli' }">
+                <input v-model="textAiExecution" type="radio" name="text-ai-execution" value="doubao_cli">
+                <span class="text-ai-execution-copy">
+                  <span class="text-ai-execution-title">
+                    <img :src="doubaoLogo" class="text-ai-execution-logo" alt="" aria-hidden="true">
+                    <strong>豆包 CLI</strong>
+                  </span>
+                </span>
+              </label>
+            </div>
+            <template v-if="textAiExecution === 'doubao_cli'">
+              <div class="info-box doubao-cli-status" :class="{ 'is-ready': localDoubaoStatus?.status === 'ready' }" role="status" aria-live="polite">
+                <span>{{ localDoubaoStatusLoading ? '正在检测本机豆包 CLI…' : localDoubaoStatusError || localDoubaoStatus?.message || '尚未检测豆包 CLI。' }}</span>
+                <button class="text-button" type="button" :disabled="localDoubaoStatusLoading" @click="refreshLocalDoubaoStatus">{{ localDoubaoStatusLoading ? '检测中…' : '刷新检测' }}</button>
+              </div>
+              <p v-if="localDoubaoStatus?.status === 'not_installed'" class="helper">在本机安装官方 CLI 后重试：<code>npm install -g @bytedance/doubao-cli</code></p>
+              <p v-else-if="localDoubaoStatus?.status === 'unsupported'" class="helper">请更新官方 CLI，然后点击“刷新检测”。</p>
+              <p v-else-if="localDoubaoStatus?.status === 'not_logged_in'" class="helper">点击下方“开始扫码登录”，再使用豆包 App 扫码确认。</p>
+              <p v-else-if="localDoubaoStatus?.status === 'login_unknown'" class="helper">暂时无法确认登录状态；可以尝试在工作台发起扫码登录，完成后会自动复查。</p>
+              <p v-else-if="localDoubaoStatusError" class="helper">状态检测请求失败，请刷新检测；豆包 CLI 任务依赖本机后端进程可访问当前用户的 CLI 登录状态。</p>
+              <div v-if="localDoubaoStatus?.status === 'not_logged_in' || localDoubaoStatus?.status === 'login_unknown'" class="doubao-login-controls">
+                <button v-if="localDoubaoLoginState && isLocalDoubaoLoginActive(localDoubaoLoginState.status)" class="text-button" type="button" :disabled="localDoubaoLoginBusy" @click="cancelLocalDoubaoLogin">{{ localDoubaoLoginBusy ? '正在取消…' : '取消登录' }}</button>
+                <button v-else class="text-button" type="button" :disabled="localDoubaoLoginBusy || localDoubaoStatusLoading" @click="startLocalDoubaoLogin">{{ localDoubaoLoginBusy ? '正在启动…' : localDoubaoLoginState?.status === 'failed' || localDoubaoLoginState?.status === 'timed_out' ? '重新扫码登录' : localDoubaoStatus?.status === 'login_unknown' ? '尝试扫码登录' : '开始扫码登录' }}</button>
+              </div>
+              <div v-if="localDoubaoLoginState && isLocalDoubaoLoginActive(localDoubaoLoginState.status)" class="doubao-login-panel" role="status" aria-live="polite">
+                <div class="doubao-login-qr-frame">
+                  <img v-if="localDoubaoLoginState.qr_available && !localDoubaoQrFailed" :key="localDoubaoQrRefreshKey" :src="api.localDoubaoLoginQrUrl(localDoubaoQrRefreshKey)" alt="豆包 CLI 登录二维码" @load="localDoubaoQrFailed = false" @error="localDoubaoQrFailed = true" />
+                  <span v-else>{{ localDoubaoLoginState.qr_available ? '二维码暂时无法读取' : '正在生成二维码…' }}</span>
+                </div>
+                <div class="doubao-login-copy">
+                  <strong>{{ localDoubaoLoginState.message }}</strong>
+                  <p>打开手机豆包 App 扫码并确认。登录成功后，工作台会自动更新状态。</p>
+                </div>
+              </div>
+              <p v-else-if="localDoubaoLoginState && ['failed', 'cancelled', 'timed_out'].includes(localDoubaoLoginState.status) && localDoubaoLoginState.message" class="required-field-error" role="alert">{{ localDoubaoLoginState.message }}</p>
+            </template>
+          </section>
           <div v-if="selectedSteps.includes('analyze_comments')" class="info-box" role="note">
-            <span v-if="commentSettingsReady">评论分析使用全局设置：{{ commentAnalysisOptions.mode === 'economy' ? '经济模式' : '全量模式' }}，每批最多 {{ commentAnalysisOptions.batch_size }} 条，预算 {{ commentAnalysisOptions.budget_cny }} 元 / {{ commentAnalysisOptions.token_budget }} Token。请核对模型及单价。</span>
+            <span v-if="commentSettingsReady && textAiExecution === 'doubao_cli'">评论筛选使用全局候选数量与分批设置（每批最多 {{ commentAnalysisOptions.batch_size }} 条）；豆包 CLI 模式不限制金额或 Token 预算，用量和费用未知。</span>
+            <span v-else-if="commentSettingsReady">评论分析使用全局设置：{{ commentAnalysisOptions.mode === 'economy' ? '经济模式' : '全量模式' }}，每批最多 {{ commentAnalysisOptions.batch_size }} 条，预算 {{ commentAnalysisOptions.budget_cny }} 元 / {{ commentAnalysisOptions.token_budget }} Token。请核对模型及单价。</span>
             <span v-else>{{ commentSettingsError || '正在读取评论分析设置…' }}</span>
             <button v-if="commentSettingsError" class="text-button" type="button" @click="loadCommentSettings">重试读取</button>
             <RouterLink class="text-button" :to="{ name: 'settings', query: { tab: 'comments' } }">评论分析设置 →</RouterLink>
@@ -702,17 +934,10 @@ onActivated(() => {
 
           <div v-if="taskError" class="info-box form-error" role="alert">{{ taskError }}</div>
           <div v-if="taskSuccess" class="info-box task-success" role="status" aria-live="polite">
-            <span>{{ taskSuccess.task.source.kind === 'file' ? '导入任务' : selectedSteps.includes('comments') ? '下载与评论任务' : '下载任务' }}已提交，当前状态：{{ taskSuccess.task.status }}。</span>
+            <span>{{ taskSuccess.task.source.kind === 'file' ? '导入任务' : taskSuccess.task.steps.some((step) => step.kind === 'comments') ? '下载与评论任务' : '下载任务' }}已提交，当前状态：{{ taskSuccess.task.status }}。</span>
             <code>任务 ID：{{ taskSuccess.task.id }}</code>
           </div>
 
-          <div class="path-preview" role="note">
-            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-              <path d="M3 7h7l2 2h9v10H3zM3 7V5h7l2 2" />
-            </svg>
-            <span>{{ sourceMode === 'file' ? '原媒体保持不动；校验后的副本写入你选择的归档目录。' : '媒体会复制到你选择的归档目录；原分享地址不会作为任务结果返回。' }}</span>
-            <RouterLink class="text-button path-setting-link" :to="{ name: 'settings', query: { tab: 'folders' } }">设置</RouterLink>
-          </div>
           <section v-if="requiresCloudModel" class="task-model-profile-panel" aria-labelledby="task-model-profile-title">
             <div class="task-model-profile-choice">
               <label id="task-model-profile-title" class="form-label" for="task-model-profile-select"><span class="required-marker" aria-hidden="true">*</span>本次云端模型配置</label>
@@ -733,11 +958,10 @@ onActivated(() => {
             <p v-else-if="!selectedModelProfile && !modelProfilesLoading" class="helper">请先保存一套模型配置，任务才会调用云端模型。</p>
           </section>
           <div v-if="requiresCloudModel" class="info-box task-cloud-consent" role="note">
-            点击“创建任务”时会自动授权本次所选云端步骤。对应材料将发送给 {{ providerName }}（{{ cloudModelName }}），费用无法估算。
+            点击“创建任务”时会自动授权本次云端步骤：{{ selectedCloudStepLabels.join('、') }}。对应材料将发送给 {{ providerName }}（{{ cloudModelName }}），费用无法估算。
             <span v-if="selectedScriptStyles.length">本次稿件风格：{{ selectedScriptStyles.map((item) => item.name).join('、') }}。{{ selectedScriptReferencePaths.length ? `模型还会收到这些风格参考 Markdown：${selectedScriptReferencePaths.join('、')}。` : '所选模板没有关联参考 Markdown。' }}</span>
           </div>
           <div class="form-footer">
-            <span class="helper">{{ selectedCloudSteps.length ? '创建任务将按本次选择执行云端模型步骤。' : selectedOcr ? (ocrMode === 'local' ? 'OCR 在本机离线识别。' : `OCR 会自动将抽取的图片发送给${providerName}识别。`) : sourceMode === 'file' ? '导入只在本机校验原文件并写入归档目录，不会调用云端模型。' : platformAccessMode === 'account' ? '本次平台请求使用已登录账号会话；不会因此调用云端模型。' : selectedSteps.includes('comments') ? '评论仅通过平台匿名公开页面采集；当前任务不调用云端模型。' : '当前任务只在本机下载与归档，不会调用云端模型。' }}</span>
             <div class="form-submit-actions">
               <button class="button" type="submit" :disabled="taskState.creating || previewing || uploadBusy || (selectedSteps.includes('generate_scripts') && (scriptStyleTemplatesLoading || Boolean(scriptStyleTemplatesError) || scriptStyleSelectionInvalid))">
                 {{ taskState.creating ? '正在提交…' : '创建任务 · 查看后续流程' }}
@@ -762,9 +986,9 @@ onActivated(() => {
           <p v-if="transcriptionMode === 'local'">{{ localModelAdvice(localModel) }}模型通常越大，资源占用越高；效果取决于音频和设备。</p>
           <p v-if="transcriptionMode === 'local'">音频仅在本机转写；中文结果默认处理为简体，模型原文单独保留。“未准备”表示此项目尚未完成模型下载和校验。</p>
           <p v-else>所选音频片段将在授权后发送给 {{ providerName }}（语言由服务商自动识别），费用无法估算。</p>
-          <p class="transcribe-status" role="status">{{ transcriptionMode === 'local' ? (localStatusLoading ? '正在读取本地模型状态…' : localStatusError || (localModelReady ? '本地模型已准备，可以选择转写。' : '模型或依赖尚未准备，请前往模型与服务设置。')) : configState.health === null ? '模型配置状态暂不可用。' : !asrCapableProfiles.length ? '设置中暂无支持语音转写的云端模型；请到「模型与服务设置」添加。' : !asrModelConfigured ? (selectedModelProfile?.credential.configured ? '当前选中的配置档不支持语音转写，请在上方「本次模型」中切换。' : '当前配置档的 API Key 未配置；请在设置中补全后重试。') : '云端转写已配置，可以选择转写并确认授权。' }}</p>
+          <p class="transcribe-status" role="status">{{ transcriptionMode === 'local' ? (localStatusLoading ? '正在读取本地模型状态…' : localStatusError || (localModelReady ? '本地模型已准备，可以选择转写。' : '模型或依赖尚未准备，请前往「语音转写」设置。')) : configState.health === null ? '模型配置状态暂不可用。' : !asrCapableProfiles.length ? '设置中暂无支持语音转写的云端模型；请到「云端模型」设置添加。' : !asrModelConfigured ? (selectedModelProfile?.credential.configured ? '当前选中的配置档不支持语音转写，请在上方「本次模型」中切换。' : '当前配置档的 API Key 未配置；请在设置中补全后重试。') : '云端转写已配置，可以选择转写并确认授权。' }}</p>
           <el-button v-if="transcriptionMode === 'local' && localStatusError" link type="primary" @click="refreshLocalStatus">重试读取模型</el-button>
-          <RouterLink class="text-button" :to="{ name: 'settings', query: { tab: 'models' } }" @click="settingsDialogVisible = false">模型与服务设置 →</RouterLink>
+          <RouterLink class="text-button" :to="transcriptionMode === 'local' ? { name: 'settings', query: { tab: 'asr' } } : { name: 'settings', query: { tab: 'models' } }" @click="settingsDialogVisible = false">{{ transcriptionMode === 'local' ? '语音转写设置 →' : '云端模型设置 →' }}</RouterLink>
         </section>
       </template>
       <template v-else>
@@ -804,6 +1028,7 @@ onActivated(() => {
 .source-tab-button--file { padding-right: 36px; }
 .source-tab-arrow { position: absolute; top: 50%; right: 12px; width: 16px; height: 16px; transform: translateY(-50%); color: var(--text-tertiary); fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .source-tab-button--file[aria-selected="true"] .source-tab-arrow { color: inherit; }
+.source-panel-actions { display: flex; align-items: center; gap: 10px; flex: none; }
 
 .task-layout { display: grid; grid-template-columns: minmax(330px, .78fr) minmax(0, 1.22fr); gap: 12px; align-items: start; }
 .source-column { display: grid; gap: 12px; min-width: 0; }
@@ -839,7 +1064,7 @@ onActivated(() => {
 .status-details summary { color: var(--pine); cursor: pointer; }
 .status-details ul { padding-left: 18px; }
 .steps-panel .path-preview { background: #f5f8ff; }
-.steps-panel .form-footer { margin-top: 10px; padding-top: 10px; }
+.steps-panel .form-footer { justify-content: flex-end; margin-top: 10px; padding-top: 10px; }
 .task-model-profile-panel { display: grid; gap: 9px; margin-top: 10px; padding: 12px 14px; border: 1px solid #d9e5ff; border-radius: 7px; background: #fff; }
 .task-model-profile-choice { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 7px 12px; }
 .task-model-profile-choice .form-label { grid-column: 1 / -1; margin: 0; }
@@ -849,6 +1074,31 @@ onActivated(() => {
 .task-model-profile-summary > span:not(.task-model-profile-key) { display: grid; gap: 3px; min-width: 0; }
 .task-model-profile-summary small { color: var(--text-tertiary); font-size: var(--fs-caption); }
 .task-model-profile-summary strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-body-sm); }
+.text-ai-execution-heading { margin: 0; }
+.text-ai-execution-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
+.text-ai-execution-card { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; gap: 7px 10px; min-width: 0; min-height: 72px; padding: 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); cursor: pointer; transition: border-color .16s ease, background-color .16s ease; }
+.text-ai-execution-card:hover { border-color: var(--pine); }
+.text-ai-execution-card.is-selected { border-color: var(--pine); background: var(--pine-soft); }
+.text-ai-execution-card:has(input:focus-visible) { outline: 2px solid var(--pine); outline-offset: 1px; }
+.text-ai-execution-card input[type="radio"] { width: 16px; height: 16px; margin: 2px 0 0; accent-color: var(--pine); }
+.text-ai-execution-copy { display: grid; gap: 5px; min-width: 0; }
+.text-ai-execution-copy strong { color: var(--text-primary); font-size: var(--fs-title-md); font-weight: var(--fw-semibold); line-height: var(--lh-tight); }
+.text-ai-execution-description { color: var(--text-secondary); font-size: var(--fs-body-sm); line-height: var(--lh-base); overflow-wrap: anywhere; }
+.text-ai-execution-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.text-ai-execution-logo { display: block; width: 40px; height: 40px; flex: 0 0 auto; object-fit: contain; }
+.doubao-cli-status { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; margin: 0; }
+.doubao-cli-status > span { min-width: 0; overflow-wrap: anywhere; }
+.doubao-cli-status.is-ready { color: var(--success); background: var(--success-soft); }
+.doubao-cli-status .text-button { flex: 0 0 auto; }
+.doubao-login-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
+.doubao-login-controls .text-button { min-height: 32px; }
+.doubao-login-panel { display: grid; grid-template-columns: minmax(112px, 144px) minmax(0, 1fr); align-items: center; gap: 12px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-hover); }
+.doubao-login-qr-frame { display: grid; width: 100%; aspect-ratio: 1; place-items: center; overflow: hidden; border: 1px solid var(--line); border-radius: 6px; background: var(--paper); }
+.doubao-login-qr-frame img { display: block; width: calc(100% - 12px); height: calc(100% - 12px); object-fit: contain; }
+.doubao-login-qr-frame span { padding: 8px; color: var(--text-tertiary); font-size: var(--fs-caption); text-align: center; }
+.doubao-login-copy { display: grid; gap: 6px; min-width: 0; }
+.doubao-login-copy strong { color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-semibold); overflow-wrap: anywhere; }
+.doubao-login-copy p { margin: 0; color: var(--text-secondary); font-size: var(--fs-body-sm); line-height: var(--lh-base); overflow-wrap: anywhere; }
 .task-model-profile-key { padding: 4px 8px; border-radius: 5px; font-size: var(--fs-caption); font-weight: var(--fw-medium); white-space: nowrap; }
 .task-model-profile-key.is-ready { color: #147d48; background: #e9f7ef; }
 .task-model-profile-key.is-missing { color: #9b5a00; background: #fff4d8; }
@@ -869,8 +1119,10 @@ onActivated(() => {
 .transcribe-status { padding: 10px; border: 1px solid #d9e5ff; border-radius: 5px; background: #f2f6ff; }
 @media (max-width: 850px) { .task-layout { grid-template-columns: 1fr; } }
 @media (max-width: 850px) { .task-model-profile-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 520px) { .text-ai-execution-options { grid-template-columns: 1fr; } }
 @media (max-width: 520px) { .source-mode-switch { grid-template-columns: 1fr; } }
 @media (max-width: 480px) { .transcribe-fields { grid-template-columns: 1fr; } .transcribe-language { grid-column: auto; } }
+@media (max-width: 360px) { .doubao-login-panel { grid-template-columns: 1fr; } .doubao-login-qr-frame { width: min(100%, 144px); } }
 
 .local-import-panel { display: grid; gap: 12px; }
 .comment-sort-choice { display: grid; gap: .45rem; max-width: 18rem; margin-top: .75rem; }

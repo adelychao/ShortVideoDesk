@@ -30,6 +30,7 @@ SETTING_KEYS = (
     "obsidian_output_directories",
     "model_provider",
     "model_id",
+    "doubao_cli_model_id",
     "asr_model_id",
     "model_base_url",
     "vector_search_enabled",
@@ -48,6 +49,7 @@ DEFAULT_SETTINGS: dict[str, object] = {
     "obsidian_output_directories": [],
     "model_provider": "zhipu",
     "model_id": "glm-5.3-flash",
+    "doubao_cli_model_id": None,
     "asr_model_id": "glm-asr-2512",
     "model_base_url": None,
     "vector_search_enabled": False,
@@ -133,6 +135,13 @@ class AppConfig:
             raw_model_id.strip()
             if isinstance(raw_model_id, str)
             and _MODEL_ID_PATTERN.fullmatch(raw_model_id.strip())
+            else None
+        )
+        raw_doubao_cli_model_id = values["doubao_cli_model_id"]
+        values["doubao_cli_model_id"] = (
+            raw_doubao_cli_model_id.strip()
+            if isinstance(raw_doubao_cli_model_id, str)
+            and _MODEL_ID_PATTERN.fullmatch(raw_doubao_cli_model_id.strip())
             else None
         )
         raw_asr_model_id = values["asr_model_id"]
@@ -249,6 +258,14 @@ class AppConfig:
                 raise ValueError("模型 ID 格式无效。")
             model_id = model_id.strip()
         normalized["model_id"] = model_id
+
+        doubao_cli_model_id = current["doubao_cli_model_id"]
+        if doubao_cli_model_id is None or (isinstance(doubao_cli_model_id, str) and not doubao_cli_model_id.strip()):
+            normalized["doubao_cli_model_id"] = None
+        elif not isinstance(doubao_cli_model_id, str) or not _MODEL_ID_PATTERN.fullmatch(doubao_cli_model_id.strip()):
+            raise ValueError("豆包 CLI 模型 ID 格式无效。")
+        else:
+            normalized["doubao_cli_model_id"] = doubao_cli_model_id.strip()
 
         asr_model_id = current["asr_model_id"]
         if asr_model_id is not None:

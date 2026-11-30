@@ -12,6 +12,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .database import Database
+from .knowledge_card_options import TEXT_AI_STEPS, insert_options, validate_options
 from .models import (
     AssetRecord,
     ArtifactRecord,
@@ -30,9 +31,33 @@ class TaskRepository:
     def __init__(self, database: Database) -> None:
         self.database = database
 
-    def create_task(self, source: SourceRecord, steps: list[StepRecord]) -> tuple[AssetRecord, TaskRecord]:
+    def create_task(
+        self,
+        source: SourceRecord,
+        steps: list[StepRecord],
+        *,
+        knowledge_card_execution: str = "cloud_api",
+        knowledge_card_cli_authorized: bool = False,
+        text_ai_execution_scope: str = "knowledge_cards",
+    ) -> tuple[AssetRecord, TaskRecord]:
+        if text_ai_execution_scope not in {"knowledge_cards", "text_ai"}:
+            raise ValueError("text AI execution scope is invalid")
+        has_knowledge_cards = any(step.kind is StepKind.KNOWLEDGE_CARDS for step in steps)
+        has_text_ai_steps = any(step.kind.value in TEXT_AI_STEPS for step in steps)
+        validate_options(
+            knowledge_card_execution,
+            knowledge_card_cli_authorized,
+            has_text_ai_steps if text_ai_execution_scope == "text_ai" else has_knowledge_cards,
+        )
         with self.database.transaction(write=True) as connection:
-            return self._create_task_in_transaction(connection, source, steps)
+            return self._create_task_in_transaction(
+                connection,
+                source,
+                steps,
+                knowledge_card_execution=knowledge_card_execution,
+                knowledge_card_cli_authorized=knowledge_card_cli_authorized,
+                text_ai_execution_scope=text_ai_execution_scope,
+            )
 
     def get_task(self, task_id: str) -> TaskRecord | None:
         with self.database.transaction() as connection:
@@ -156,8 +181,20 @@ class TaskRepository:
         legacy_path: str | None = None,
         legacy_status: str | None = None,
         step_status: str = "queued",
+        knowledge_card_execution: str = "cloud_api",
+        knowledge_card_cli_authorized: bool = False,
+        text_ai_execution_scope: str = "knowledge_cards",
     ) -> tuple[AssetRecord, TaskRecord]:
         _validate_steps(steps)
+        if text_ai_execution_scope not in {"knowledge_cards", "text_ai"}:
+            raise ValueError("text AI execution scope is invalid")
+        has_knowledge_cards = any(step.kind is StepKind.KNOWLEDGE_CARDS for step in steps)
+        has_text_ai_steps = any(step.kind.value in TEXT_AI_STEPS for step in steps)
+        validate_options(
+            knowledge_card_execution,
+            knowledge_card_cli_authorized,
+            has_text_ai_steps if text_ai_execution_scope == "text_ai" else has_knowledge_cards,
+        )
         now = _utc_now()
         created = created_at or now
         updated = updated_at or created
@@ -244,6 +281,16 @@ class TaskRepository:
                 ),
             )
 
+        should_persist_options = has_text_ai_steps if text_ai_execution_scope == "text_ai" else has_knowledge_cards
+        if should_persist_options:
+            insert_options(
+                connection,
+                task_id,
+                execution=knowledge_card_execution,
+                cli_authorized=knowledge_card_cli_authorized,
+                execution_scope=text_ai_execution_scope,
+            )
+
         asset_row = connection.execute("SELECT * FROM assets WHERE id = ?", (asset_id,)).fetchone()
         task_row = connection.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         assert asset_row is not None and task_row is not None
@@ -262,6 +309,7 @@ class TaskRepository:
             created_at=_datetime_from_db(row["created_at"]),
             updated_at=_datetime_from_db(row["updated_at"]),
             steps=[_step_from_row(step) for step in steps],
+            main_workflow_elapsed_seconds=row["main_workflow_elapsed_seconds"],
         )
 
 

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { onUnmounted, ref, watch } from 'vue'
+import { ElTooltip } from 'element-plus'
+import 'element-plus/es/components/tooltip/style/css'
 import type { CommentCollectionState, TaskArtifact, TaskConsentRecord, TaskDetail, TaskRecord, TaskStep, TaskTranscriptionConfig } from '../api/types'
 import TranscriptionRetrySettings from './TranscriptionRetrySettings.vue'
 
@@ -8,15 +10,18 @@ const props = defineProps<{
   artifacts: TaskArtifact[]
   consents: TaskConsentRecord[]
   modelRuns: TaskDetail['model_runs']
+  textAiExecution: TaskDetail['text_ai_execution']
+  knowledgeCardExecution: TaskDetail['knowledge_card_execution']
   transcriptionConfig: TaskTranscriptionConfig
   commentState: CommentCollectionState | null
   busy?: boolean
 }>()
 
 const emit = defineEmits<{
-  (event: 'retry', stepId: string, ocrAction?: 'continue' | 'restart', transcriptionAuthorized?: boolean, downloadQuality?: '720p'): void
+  (event: 'retry', stepId: string, ocrAction?: 'continue' | 'restart', transcriptionAuthorized?: boolean, downloadQuality?: '720p', knowledgeCardCliAuthorized?: boolean, textAiCliAuthorized?: boolean): void
   (event: 'skip', stepId: string): void
   (event: 'reauthorize-comments', stepId: string, artifactId: string): void
+  (event: 'view-model-runs'): void
 }>()
 const authorizeUpdatedComments = ref(false)
 const retryApprovedStepId = ref('')
@@ -71,7 +76,32 @@ function stepStatusLabel(step: TaskStep, task: TaskRecord): string {
   return label(step.status)
 }
 
+function stepLabel(step: TaskStep): string {
+  if (isDoubaoTextAiStep(step)) {
+    return `${stepLabels[step.kind]} · 豆包 CLI`
+  }
+  return stepLabels[step.kind] ?? step.kind
+}
+
+function stepConsent(step: TaskStep): TaskConsentRecord | undefined {
+  const matchesScope = (consent: TaskConsentRecord) => consent.step_kind === step.kind
+    && consent.authorized
+    && JSON.stringify(consent.artifact_ids) === JSON.stringify(step.input_artifact_ids)
+  const scopedConsent = [...props.consents].reverse().find(matchesScope)
+  if (scopedConsent || step.kind === 'analyze_structure') return scopedConsent
+  return [...props.consents].reverse().find((consent) => consent.step_kind === step.kind && consent.authorized)
+}
+
+function isDoubaoTextAiStep(step: TaskStep): boolean {
+  if (step.kind === 'knowledge_cards') return props.knowledgeCardExecution === 'doubao_cli'
+  if (step.kind === 'analyze_structure') return stepConsent(step)?.provider_id === 'doubao_cli'
+  return ['analyze_comments', 'generate_scripts'].includes(step.kind) && props.textAiExecution === 'doubao_cli'
+}
+
 function stepMessage(step: TaskStep): string | null {
+  if (isDoubaoTextAiStep(step) && step.status === 'running') {
+    return '豆包 CLI 正在处理本步骤…'
+  }
   if (step.kind === 'ocr' && step.status === 'awaiting_authorization') return '关键帧已生成，继续后将发送给云端模型识别。'
   return step.message
 }
@@ -107,6 +137,14 @@ function outputArtifactNames(step: TaskStep, ids: string[], artifacts: TaskArtif
   return cards.length ? cards.map((artifact) => artifact.name).join('、') : '暂无知识卡'
 }
 
+function inputArtifactIds(step: TaskStep): string[] {
+  if (step.input_artifact_ids.length) return step.input_artifact_ids
+  const latestRun = props.modelRuns
+    .filter((run) => run.step_id === step.id && run.artifact_ids.length > 0)
+    .sort((left, right) => right.created_at.localeCompare(left.created_at))[0]
+  return latestRun?.artifact_ids ?? []
+}
+
 function dependencyNames(ids: string[], task: TaskRecord): string {
   if (!ids.length) return '无'
   return ids.map((id) => {
@@ -135,7 +173,7 @@ function isLocalOcr(step: TaskStep): boolean {
 function canRetryAnalysis(step: TaskStep, taskStatus: string): boolean {
   return step.kind === 'analyze_comments'
     && step.error_code !== 'comments_analysis_stale'
-    && ['failed', 'interrupted', 'blocked', 'cancelled'].includes(step.status)
+    && ['failed', 'interrupted', 'blocked', 'cancelled', 'partial'].includes(step.status)
     && !['queued', 'running'].includes(taskStatus)
 }
 
@@ -194,20 +232,52 @@ function canContinueFirstAnalysis(step: TaskStep): boolean {
 }
 
 function retryAnalysis(stepId: string): void {
-  if (retryApprovedStepId.value !== stepId) return
   retryApprovedStepId.value = ''
-  emit('retry', stepId)
+  emit('retry', stepId, undefined, false, undefined, false, props.textAiExecution === 'doubao_cli')
 }
 
 function retryModelStep(stepId: string): void {
   if (retryApprovedStepId.value !== stepId) return
   retryApprovedStepId.value = ''
-  emit('retry', stepId)
+  const step = props.task.steps.find((candidate) => candidate.id === stepId)
+  const localTextAi = Boolean(step && isDoubaoTextAiStep(step))
+  emit('retry', stepId, undefined, false, undefined,
+    step?.kind === 'knowledge_cards' && localTextAi, localTextAi)
 }
 
 function analysisModel(consents: TaskConsentRecord[]): string {
   const consent = [...consents].reverse().find((item) => item.step_kind === 'analyze_comments' && item.authorized)
   return consent ? `${consent.provider_id} · ${consent.model_id}` : '原授权模型'
+}
+
+function retryAnalysisHelp(step: TaskStep): string {
+  const messages: string[] = []
+  if (step.kind === 'analyze_structure') {
+    if (isDoubaoTextAiStep(step)) {
+      messages.push('将使用豆包 CLI 重新发送本步骤选择的转写与 OCR 文本；实际用量和费用未知。')
+    } else {
+      const consent = stepConsent(step)
+      const model = consent ? `${consent.provider_id} · ${consent.model_id}` : '原授权模型'
+      messages.push(`将使用 ${model} 重新发送本步骤选择的转写与 OCR 文本；费用取决于服务商。`)
+    }
+    return messages.join('\n\n')
+  }
+  if (step.status === 'partial') {
+    messages.push('继续时会校验并复用已保存的批次响应，只处理尚未完成的部分。若某批次已有调用记录但缺少匹配的有效响应，会为避免重复调用而停止，不会自动重发；新发起的批次仍可能产生额外用量或费用。')
+  }
+  if (step.error_code === 'provider_timeout') {
+    messages.push('本次请求结果未知，服务商可能已经处理或计费。请先查看模型调用记录；重新请求可能产生额外费用。')
+  }
+  if (isDoubaoTextAiStep(step)) {
+    messages.push(step.status === 'partial'
+      ? '未调用的评论批次将由豆包 CLI 继续处理；实际用量和费用未知。'
+      : '将使用豆包 CLI 重新发送本步骤的评论资料；实际用量和费用未知。')
+  } else {
+    messages.push(step.status === 'partial'
+      ? `未调用的评论批次将由 ${analysisModel(props.consents)} 继续处理；费用未知。`
+      : `将使用 ${analysisModel(props.consents)} 重新发送本步骤的评论资料；费用未知。`)
+  }
+  return messages.join('\n\n')
 }
 
 function latestCommentNote(artifacts: TaskArtifact[]): TaskArtifact | undefined {
@@ -229,7 +299,7 @@ function authorizeComments(stepId: string, artifactId: string): void {
         <summary class="task-step-summary">
           <span class="task-step-index">{{ step.ordinal + 1 }}</span>
           <span class="task-step-summary-content">
-            <span class="task-step-name">{{ stepLabels[step.kind] ?? step.kind }}</span>
+            <span class="task-step-name">{{ stepLabel(step) }}</span>
             <span v-if="stepMessage(step)" class="task-step-summary-message" :title="stepMessage(step) ?? ''">{{ stepMessage(step) }}</span>
             <span v-else class="task-step-summary-message">{{ step.status === 'queued' ? '等待前置步骤或可用资源' : '点击查看详情' }}</span>
           </span>
@@ -270,7 +340,7 @@ function authorizeComments(stepId: string, artifactId: string): void {
           <p v-if="step.kind === 'comments' && commentState?.stop_reason && (step.status === 'partial' || commentState.stop_reason.includes('楼中楼'))" class="task-step-message">已保存 {{ commentState.collected_count }} 条，{{ commentState.page_count }} 页。{{ step.status === 'partial' ? '停止原因' : '采集提示' }}：{{ commentState.stop_reason }}</p>
           <dl class="task-step-artifacts">
             <div><dt>前置步骤</dt><dd>{{ dependencyNames(step.depends_on, task) }}</dd></div>
-            <div><dt>输入产物</dt><dd>{{ artifactNames(step.input_artifact_ids, artifacts) }}</dd></div>
+            <div v-if="inputArtifactIds(step).length"><dt>输入产物</dt><dd>{{ artifactNames(inputArtifactIds(step), artifacts) }}</dd></div>
             <div><dt>输出产物</dt><dd>{{ outputArtifactNames(step, step.output_artifact_ids, artifacts) }}</dd></div>
             <div><dt>重试次数</dt><dd>{{ step.retry_count }}</dd></div>
           </dl>
@@ -325,24 +395,30 @@ function authorizeComments(stepId: string, artifactId: string): void {
             </button>
           </div>
           <div v-if="canRetryModelStep(step, task)" class="task-step-actions">
-            <p v-if="step.kind === 'knowledge_cards'">会先复用与当前口播稿、提示词和模型相符的已保存响应；没有可用响应时才请求模型，可能产生费用。中断前已保存的卡片会保留。</p>
+            <p v-if="isDoubaoTextAiStep(step) && step.kind === 'analyze_structure'">将使用豆包 CLI 重新发送本步骤选择的转写与 OCR 文本；实际用量和费用未知，已有分析产物会保留。</p>
+            <p v-else-if="isDoubaoTextAiStep(step)">会先复用与当前输入和豆包 CLI 版本相符的已保存响应；没有可用响应时会按本步骤重新发送评论、口播正文或风格资料。费用和 Token 用量未知；已保存的分析结果和稿件会保留。</p>
+            <p v-else-if="step.kind === 'knowledge_cards'">会先复用与当前口播稿、提示词和模型相符的已保存响应；没有可用响应时才请求模型，可能产生费用。中断前已保存的卡片会保留。</p>
             <p v-else-if="step.kind === 'analyze_structure'">将使用已保存的转写和画面文字重新调用当前文本模型，可能产生费用；已有分析产物会保留。</p>
             <p v-else>将按原任务选择的文案风格重新调用当前文本模型，可能产生费用；已有口播稿会保留。</p>
-            <label class="consent-check"><input type="checkbox" :checked="retryApprovedStepId === step.id" :disabled="busy" @change="retryApprovedStepId = ($event.target as HTMLInputElement).checked ? step.id : ''" /> {{ step.kind === 'knowledge_cards' ? '我已了解没有可复用响应时会重新调用云端模型，并可能产生额外费用。' : '我已了解本次重试会重新调用云端模型，并可能产生额外费用。' }}</label>
+            <label class="consent-check"><input type="checkbox" :checked="retryApprovedStepId === step.id" :disabled="busy" @change="retryApprovedStepId = ($event.target as HTMLInputElement).checked ? step.id : ''" /> {{ isDoubaoTextAiStep(step) ? '我确认允许豆包 CLI 在没有可复用结果时重新处理本步骤材料。' : step.kind === 'knowledge_cards' ? '我已了解没有可复用响应时会重新调用云端模型，并可能产生额外费用。' : '我已了解本次重试会重新调用云端模型，并可能产生额外费用。' }}</label>
             <button class="button button-secondary button-small" type="button" :disabled="busy || retryApprovedStepId !== step.id" @click="retryModelStep(step.id)">
               {{ busy ? '正在提交…' : step.kind === 'knowledge_cards' ? '确认并重新生成知识卡' : step.kind === 'analyze_structure' ? '确认并重新分析内容结构' : '确认并重新生成口播稿' }}
             </button>
           </div>
           <div v-if="canRetryAnalysis(step, task.status)" class="task-step-actions">
-            <p v-if="step.error_code === 'provider_timeout'">本次请求结果未知，服务商可能已经处理或计费。请先查看调用记录；重新请求可能产生额外费用。</p>
-            <a v-if="modelRuns.some((run) => run.step_id === step.id)" href="#model-runs-title">查看云端模型调用记录</a>
-            <p>将使用 {{ analysisModel(consents) }} 重新发送本步骤的评论资料；费用未知。</p>
-            <label class="consent-check"><input type="checkbox" :checked="retryApprovedStepId === step.id" :disabled="busy" @change="retryApprovedStepId = ($event.target as HTMLInputElement).checked ? step.id : ''" /> 我已核对本次请求状态，同意再次发送评论并承担可能产生的费用</label>
-            <button class="button button-secondary button-small" type="button" :disabled="busy || retryApprovedStepId !== step.id" @click="retryAnalysis(step.id)">确认重试筛选评论</button>
+            <div class="task-step-retry-row">
+              <button class="button button-secondary button-small" type="button" :disabled="busy" @click="retryAnalysis(step.id)">{{ busy ? '正在提交…' : step.status === 'partial' ? '继续筛选评论' : '重试筛选评论' }}</button>
+              <ElTooltip :content="retryAnalysisHelp(step)" effect="light" :trigger="['hover', 'focus']" placement="top" :show-after="250" popper-class="task-step-retry-tooltip">
+                <span class="task-step-info" tabindex="0" aria-label="查看继续筛选说明">?</span>
+              </ElTooltip>
+              <button v-if="modelRuns.some((run) => run.step_id === step.id)" class="text-button task-step-model-runs-link" type="button" @click="emit('view-model-runs')">查看模型调用记录</button>
+            </div>
           </div>
           <div v-if="canContinueFirstAnalysis(step)" class="task-step-actions">
-            <p>尚未发送评论；将使用创建任务时已授权的模型筛选已保存的评论。</p>
-            <button class="button button-secondary button-small" type="button" :disabled="busy" @click="emit('retry', step.id)">继续筛选已采集评论</button>
+            <p v-if="isDoubaoTextAiStep(step)">尚未发送评论；豆包 CLI 将筛选已保存的评论，实际用量和费用未知。</p>
+            <p v-else>尚未发送评论；将使用创建任务时已授权的模型筛选已保存的评论。</p>
+            <label v-if="isDoubaoTextAiStep(step)" class="consent-check"><input type="checkbox" :checked="retryApprovedStepId === step.id" :disabled="busy" @change="retryApprovedStepId = ($event.target as HTMLInputElement).checked ? step.id : ''" /> 我确认将评论资料发送给豆包 CLI。</label>
+            <button class="button button-secondary button-small" type="button" :disabled="busy || (isDoubaoTextAiStep(step) && retryApprovedStepId !== step.id)" @click="isDoubaoTextAiStep(step) ? retryAnalysis(step.id) : emit('retry', step.id)">继续筛选已采集评论</button>
           </div>
           <div v-else-if="step.kind === 'analyze_comments' && step.error_code === 'comments_analysis_stale' && !['queued', 'running'].includes(task.status) && latestCommentNote(artifacts)" class="task-step-actions">
             <p>评论资料可能不完整或已经更新：{{ latestCommentNote(artifacts)?.name }}（{{ latestCommentNote(artifacts)?.id }}）。将发送给本机当前配置的文本模型，费用未知。</p>

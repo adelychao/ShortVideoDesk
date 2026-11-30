@@ -7,7 +7,14 @@ import json
 
 from ..runner import RunnerError, StepContext, StepResult, TaskCancelled
 from .artifact_store import register_bytes
-from .model_call import authorized_model_call, configured_model_id, configured_provider_id
+from ..knowledge_card_options import DOUBAO_CLI
+from ..providers import doubao_cli
+from .model_call import (
+    authorized_doubao_cli_call,
+    authorized_model_call,
+    configured_model_id,
+    configured_text_ai,
+)
 from .text_analysis_common import (
     excerpt_in_source,
     json_bytes,
@@ -39,8 +46,15 @@ class StructureAnalysis:
     sections: list[StructureSection]
 
 
-def analyze_structure(context: StepContext, text_artifact_ids: list[str]) -> StructureAnalysis:
-    model_id = configured_model_id(context)
+def analyze_structure(
+    context: StepContext,
+    text_artifact_ids: list[str],
+    *,
+    provider_id: str | None = None,
+    model_id: str | None = None,
+) -> StructureAnalysis:
+    if model_id is None:
+        model_id = configured_model_id(context)
     if not text_artifact_ids:
         text_artifact_ids = [item.id for item in text_inputs(context, include_comments=False)]
     sources = {item: read_artifact_text(context, item) for item in text_artifact_ids}
@@ -61,23 +75,35 @@ def analyze_structure(context: StepContext, text_artifact_ids: list[str]) -> Str
     for index, (artifact_id, start, end, text) in enumerate(chunks, start=1):
         if context.cancel_event.is_set():
             raise TaskCancelled
-        response = authorized_model_call(
-            context,
-            model_id=model_id,
-            input_artifact_ids=[artifact_id],
-            consent_artifact_ids=input_ids,
-            input_detail={"source_artifact_id": artifact_id, "char_start": start, "char_end": end, "chunk_index": index, "chunk_count": len(chunks)},
-            operation=lambda provider, prompt=prompt, text=text: provider.analyze_text(  # type: ignore[attr-defined]
-                prompt, text, model_id
-            ),
-        )
+        input_detail = {"source_artifact_id": artifact_id, "char_start": start, "char_end": end, "chunk_index": index, "chunk_count": len(chunks)}
+        if provider_id == DOUBAO_CLI:
+            response = authorized_doubao_cli_call(
+                context,
+                model_id=model_id,
+                input_artifact_ids=[artifact_id],
+                input_detail=input_detail,
+                operation=lambda prompt=prompt, text=text: doubao_cli.analyze_text(
+                    prompt, text, model_id, context.cancel_event, context.skip_event
+                ),
+            )
+        else:
+            response = authorized_model_call(
+                context,
+                model_id=model_id,
+                input_artifact_ids=[artifact_id],
+                consent_artifact_ids=input_ids,
+                input_detail=input_detail,
+                operation=lambda provider, prompt=prompt, text=text: provider.analyze_text(  # type: ignore[attr-defined]
+                    prompt, text, model_id
+                ),
+            )
         raw = str(response.text)  # type: ignore[attr-defined]
         raw_artifact = register_bytes(
             context,
             "structure_analysis_raw",
             ".json",
             json_bytes({"source_artifact_id": artifact_id, "char_start": start, "char_end": end, "request_id": getattr(response, "request_id", None), "raw_response": raw}),
-            {"media_type": "application/json", "model_id": model_id, "source_artifact_ids": [artifact_id]},
+            {"media_type": "application/json", "provider_id": provider_id, "model_id": model_id, "source_artifact_ids": [artifact_id]},
         )
         raw_responses.append({"artifact_id": raw_artifact.id, "source_artifact_id": artifact_id})
         parsed = parse_json_object(raw)
@@ -105,19 +131,23 @@ def analyze_structure(context: StepContext, text_artifact_ids: list[str]) -> Str
 
 
 def analyze_structure_step(context: StepContext) -> StepResult:
-    model_id = configured_model_id(context)
-    provider_id = configured_provider_id(context)
+    provider_id, model_id = configured_text_ai(context)
     selected = getattr(context.step, "input_artifact_ids", [])
     artifacts = [task_artifact(context, item) for item in selected] if selected else text_inputs(context, include_comments=False)
     if not artifacts or artifacts[0].kind not in {"transcript", "transcript_draft", "transcript_revision"} or any(item.kind not in {"transcript", "transcript_draft", "transcript_revision", "ocr_result", "ocr_revision"} for item in artifacts):
         raise RunnerError("text_artifact_invalid", "结构分析需要本任务的转写文本及可选 OCR 文本。", status_code=422)
-    analysis = analyze_structure(context, [item.id for item in artifacts])
+    analysis = analyze_structure(
+        context,
+        [item.id for item in artifacts],
+        provider_id=provider_id,
+        model_id=model_id,
+    )
     raw_manifest = register_bytes(
         context,
         "structure_analysis_json",
         ".json",
         json_bytes({"schema_version": 1, **asdict(analysis), "source_artifact_ids": [item.id for item in artifacts], "raw_response_artifacts": [item.id for item in _step_artifacts(context, "structure_analysis_raw")]}),
-        {"media_type": "application/json", "model_id": model_id, "source_artifact_ids": [item.id for item in artifacts]},
+        {"media_type": "application/json", "provider_id": provider_id, "model_id": model_id, "source_artifact_ids": [item.id for item in artifacts]},
     )
     lines = ["# 内容结构分析", "", f"- 模型：{provider_id} / {model_id}", "- 依据：所选转写及可选的 OCR 文本；不包含评论", ""]
     for kind in _STRUCTURE_KINDS:
@@ -139,7 +169,7 @@ def analyze_structure_step(context: StepContext) -> StepResult:
         "analysis",
         ".md",
         "\n".join(lines).encode("utf-8"),
-        {"media_type": "text/markdown", "model_id": model_id, "raw_artifact_id": raw_manifest.id, "source_artifact_ids": [item.id for item in artifacts]},
+        {"media_type": "text/markdown", "provider_id": provider_id, "model_id": model_id, "raw_artifact_id": raw_manifest.id, "source_artifact_ids": [item.id for item in artifacts]},
     )
     pending = sum(1 for item in analysis.sections if item.present and not item.verified)
     return StepResult("partial" if pending else "completed", [raw_manifest.id, markdown.id], {"result": {"section_count": len(analysis.sections), "pending_count": pending, "source_artifact_ids": [item.id for item in artifacts]}})

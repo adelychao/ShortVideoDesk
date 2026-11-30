@@ -20,6 +20,7 @@ const props = withDefaults(defineProps<{
   platform?: string | null
   modelConfigured?: boolean
   textModelConfigured?: boolean
+  textAiExecution?: 'cloud_api' | 'doubao_cli'
   asrModelConfigured?: boolean
   transcriptionSummary?: string
   ocrSummary?: string
@@ -33,6 +34,7 @@ const props = withDefaults(defineProps<{
   sourceKind: 'url',
   modelConfigured: false,
   textModelConfigured: undefined,
+  textAiExecution: 'cloud_api',
   asrModelConfigured: undefined,
   transcriptionSummary: '',
   ocrSummary: '',
@@ -67,11 +69,12 @@ const options = computed<StepOption[]>(() => [
   { kind: 'transcribe', title: '语音转文字', description: '可选择本地或云端语音转写。', available: props.asrModelConfigured ?? props.modelConfigured },
   { kind: 'ocr', title: '字幕 OCR 与校对', description: '识别视频画面中的文字，可选择本地或云端方式。', available: (props.imageModelConfigured ?? props.textModelConfigured ?? props.modelConfigured) && props.mediaType !== 'audio', dependency: '需要视频画面' },
   { kind: 'comments', title: '采集公开评论', description: '逐页采集公开主评论；默认不获取楼中楼回复。', available: commentsSupported.value, dependency: '同时需要下载素材' },
-  { kind: 'analyze_comments', title: '筛选评论', description: '按真实点赞数排序全部已采集评论，再由模型分析主题、问题、分歧并精选。', available: (props.textModelConfigured ?? props.modelConfigured) && commentsSupported.value, dependency: '需要评论采集' },
-  { kind: 'knowledge_cards', title: '生成知识卡片', description: '提取观点、方法和案例；新卡片会等待人工审核，不自动写入 Vault。', available: props.textModelConfigured ?? props.modelConfigured, dependency: '需要转写' },
-  { kind: 'generate_scripts', title: '生成多版口播稿', description: '根据原视频最终识别文案和所选风格模板生成可编辑草稿。', available: props.textModelConfigured ?? props.modelConfigured, dependency: '需要转写' },
+  { kind: 'analyze_comments', title: '筛选评论', description: '按真实点赞数排序已采集评论，再由云端模型或本机豆包分析并精选。', available: (props.textAiExecution === 'doubao_cli' || (props.textModelConfigured ?? props.modelConfigured)) && commentsSupported.value, dependency: '需要评论采集' },
+  { kind: 'knowledge_cards', title: '生成知识卡片', description: '可使用云端模型 API 或本机豆包 CLI；新卡片会等待人工审核，不自动写入 Vault。', available: true, dependency: '需要转写' },
+  { kind: 'generate_scripts', title: '生成多版口播稿', description: '根据最终识别文案和所选风格模板生成可编辑草稿。', available: props.textAiExecution === 'doubao_cli' || (props.textModelConfigured ?? props.modelConfigured), dependency: '需要转写' },
   { kind: 'write_obsidian', title: '保存到知识库', description: '将选中的 Markdown 写入你指定的目录。', available: false, dependency: '需要生成 Markdown' },
 ])
+const selectableOptions = computed(() => options.value.filter((option) => option.kind !== 'download' && option.kind !== 'import'))
 
 function optionHelpText(option: StepOption): string {
   if (option.kind === 'transcribe' && props.transcriptionSummary) return props.transcriptionSummary
@@ -136,8 +139,8 @@ function toggle(kind: StepKind, event: Event): void {
 
 <template>
   <div>
-    <div class="option-list compact-options" role="group" aria-label="任务处理步骤">
-      <div v-for="option in options" :key="option.kind" class="option-card"
+    <div class="option-list compact-options" role="group" aria-label="可选处理步骤">
+      <div v-for="option in selectableOptions" :key="option.kind" class="option-card"
         :class="{
           'is-selected': props.modelValue.includes(option.kind),
           'is-disabled': !option.available,
@@ -151,7 +154,7 @@ function toggle(kind: StepKind, event: Event): void {
             {{ optionHelpText(option) }}
           </span>
         </label>
-        <button v-if="option.kind === 'transcribe' || option.kind === 'ocr' || (option.available && props.modelValue.includes(option.kind) && (option.kind === 'download' || option.kind === 'comments'))"
+        <button v-if="option.kind === 'transcribe' || option.kind === 'ocr' || (option.available && props.modelValue.includes(option.kind) && option.kind === 'comments')"
           class="text-button option-settings" type="button" :aria-label="`${option.title}设置`" @click="emit('settings', option.kind)">设置</button>
         <section v-if="option.kind === 'generate_scripts' && props.modelValue.includes('generate_scripts')" class="script-style-picker" aria-labelledby="script-style-picker-title">
           <div class="script-style-picker-head">
@@ -176,7 +179,7 @@ function toggle(kind: StepKind, event: Event): void {
         </section>
       </div>
     </div>
-    <p class="helper dependency-note">链接任务先下载；评论筛选需要评论，结构、知识卡和口播稿需要转写。归档资料会自动加入本地全文检索。</p>
+    <p class="helper dependency-note">评论筛选需要评论，结构、知识卡和口播稿需要转写。归档资料会自动加入本地全文检索。</p>
     <p v-if="!(props.textModelConfigured ?? props.modelConfigured) || !(props.asrModelConfigured ?? props.modelConfigured)" class="helper dependency-note">云端步骤需先在设置中配置相应模型 ID 和服务商 API Key。</p>
   </div>
 </template>

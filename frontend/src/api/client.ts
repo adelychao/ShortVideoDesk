@@ -1,5 +1,8 @@
 import type {
   LocalAsrStatus,
+  LocalDoubaoLoginState,
+  LocalDoubaoModelsResponse,
+  LocalDoubaoStatus,
   LocalModelPreview,
   CreateTaskRequest,
   AppSettings,
@@ -50,6 +53,7 @@ import type {
   ArticleFromTextRequest,
   ArticleGenerationJob,
   ArticlePublishTarget,
+  KnowledgeCardExecution,
   CsdnTagCatalog,
   ToutiaoAccountPublishOptions,
   VideoPublishSauStatus,
@@ -84,6 +88,32 @@ function safeMessage(value: unknown): string {
     .replace(/https?:\/\/[^\s"'<>]+/gi, '<链接已隐藏>')
     .replace(/(token|signature|sign|auth|authorization|api[_-]?key|cookie|secret)=([^&\s]+)/gi, '$1=<已隐藏>')
     .slice(0, 500)
+}
+
+function validateLocalDoubaoLoginState(value: LocalDoubaoLoginState): LocalDoubaoLoginState {
+  const statuses: LocalDoubaoLoginState['status'][] = [
+    'idle', 'starting', 'awaiting_scan', 'ready', 'failed', 'cancelled', 'timed_out',
+  ]
+  if (!value || !statuses.includes(value.status)
+    || !(value.version === null || typeof value.version === 'string')
+    || typeof value.message !== 'string' || typeof value.qr_available !== 'boolean') {
+    throw new ApiError(502, '本机服务版本较旧或豆包登录状态数据无效，请重启工作台。')
+  }
+  return value
+}
+
+function validateLocalDoubaoModels(value: LocalDoubaoModelsResponse): LocalDoubaoModelsResponse {
+  if (!value || !Array.isArray(value.items)
+    || !value.items.every((item) => item && typeof item.id === 'string' && typeof item.name === 'string'
+      && typeof item.is_default === 'boolean' && Array.isArray(item.efforts)
+      && item.efforts.every((effort) => typeof effort === 'string'))
+    || !(value.selected_model_id === null || typeof value.selected_model_id === 'string')
+    || !(value.cli_default_model_id === null || typeof value.cli_default_model_id === 'string')
+    || !(value.saved_model_id === null || typeof value.saved_model_id === 'string')
+    || typeof value.selection_valid !== 'boolean') {
+    throw new ApiError(502, '本机服务版本较旧或豆包模型列表数据无效，请重启工作台。')
+  }
+  return value
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -152,6 +182,10 @@ export const api = {
     return `${API_BASE}/video-publish/accounts/${encodeURIComponent(accountId)}/login-qr?v=${cacheKey}`
   },
 
+  localDoubaoLoginQrUrl(cacheKey: number): string {
+    return `${API_BASE}/local-doubao/login/qr?v=${cacheKey}`
+  },
+
   addVideoPublishAccount(input: { platform_id: string; account_alias?: string; display_name?: string }): Promise<VideoPublishAccount> {
     return request('/video-publish/accounts', { method: 'POST', body: JSON.stringify(input) })
   },
@@ -186,6 +220,14 @@ export const api = {
 
   getDouyinCollections(accountId: string): Promise<{ items: string[] }> {
     return request(`/video-publish/accounts/${encodeURIComponent(accountId)}/collections`, { method: 'POST', body: JSON.stringify({}) })
+  },
+
+  getWechatChannelsCollections(accountId: string): Promise<{ items: string[] }> {
+    return request(`/video-publish/accounts/${encodeURIComponent(accountId)}/wechat-collections`, { method: 'POST', body: JSON.stringify({}) })
+  },
+
+  searchWechatChannelsLocation(accountId: string, keyword: string): Promise<{ items: import('./types').VideoPublishWechatPoi[] }> {
+    return request(`/video-publish/accounts/${encodeURIComponent(accountId)}/wechat-location-search`, { method: 'POST', body: JSON.stringify({ keyword }) })
   },
 
   searchDouyinPoi(accountId: string, keyword: string, cityCode: string | null): Promise<VideoPublishPoiSearchResult> {
@@ -691,6 +733,10 @@ export const api = {
       platform_access_mode: input.platformAccessMode ?? 'anonymous',
       platform_account_id: input.platformAccountId,
       model_profile_id: input.modelProfileId,
+      text_ai_execution: input.textAiExecution ?? input.knowledgeCardExecution ?? 'cloud_api',
+      text_ai_cli_authorized: input.textAiCliAuthorized ?? input.knowledgeCardCliAuthorized ?? false,
+      knowledge_card_execution: input.textAiExecution ?? input.knowledgeCardExecution ?? 'cloud_api',
+      knowledge_card_cli_authorized: input.textAiCliAuthorized ?? input.knowledgeCardCliAuthorized ?? false,
       consents: input.consents.map((consent) => ({
         step_kind: consent.stepKind,
         provider_id: consent.providerId,
@@ -790,10 +836,17 @@ export const api = {
     })
   },
 
-  generateStructure(taskId: string, transcriptId: string, ocrId: string | null, provider: string, model: string): Promise<{ step_id: string; task: TaskDetail['task'] }> {
+  generateStructure(
+    taskId: string,
+    transcriptId: string,
+    ocrId: string | null,
+    provider: string,
+    model: string,
+    execution: KnowledgeCardExecution = 'cloud_api',
+  ): Promise<{ step_id: string; task: TaskDetail['task'] }> {
     return request(`/tasks/${encodeURIComponent(taskId)}/structure-analysis`, {
       method: 'POST',
-      body: JSON.stringify({ transcript_artifact_id: transcriptId, ocr_artifact_id: ocrId, provider_id: provider, model_id: model, authorized: true }),
+      body: JSON.stringify({ transcript_artifact_id: transcriptId, ocr_artifact_id: ocrId, provider_id: provider, model_id: model, execution, authorized: true }),
     })
   },
 
@@ -910,11 +963,15 @@ export const api = {
     ocrAction?: 'continue' | 'restart',
     transcriptionAuthorized = false,
     downloadQuality?: '720p',
+    knowledgeCardCliAuthorized = false,
+    textAiCliAuthorized = knowledgeCardCliAuthorized,
   ): Promise<TaskDetail> {
     const body: Record<string, unknown> = {}
     if (ocrAction) body.ocr_action = ocrAction
     if (transcriptionAuthorized) body.transcription_authorized = true
     if (downloadQuality) body.download_quality = downloadQuality
+    if (knowledgeCardCliAuthorized) body.knowledge_card_cli_authorized = true
+    if (textAiCliAuthorized) body.text_ai_cli_authorized = true
     return request<TaskDetail>(
       `/tasks/${encodeURIComponent(taskId)}/steps/${encodeURIComponent(stepId)}/retry`,
       { method: 'POST', body: JSON.stringify(body) },
@@ -969,6 +1026,61 @@ export const api = {
 
   getConfig(): Promise<ConfigResponse> {
     return request<ConfigResponse>('/config')
+  },
+
+  async getLocalDoubaoStatus(): Promise<LocalDoubaoStatus> {
+    const value = await request<LocalDoubaoStatus>('/local-doubao/status')
+    if (!value || !['ready', 'not_installed', 'unsupported', 'not_logged_in', 'login_unknown'].includes(value.status)
+      || !(value.version === null || typeof value.version === 'string') || typeof value.message !== 'string') {
+      throw new ApiError(502, '本机服务版本不匹配或豆包 CLI 状态数据无效，请重启工作台。')
+    }
+    return value
+  },
+
+  async getLocalDoubaoModels(): Promise<LocalDoubaoModelsResponse> {
+    const value = await request<LocalDoubaoModelsResponse>('/local-doubao/models')
+    return validateLocalDoubaoModels(value)
+  },
+
+  async saveLocalDoubaoModel(modelId: string): Promise<LocalDoubaoModelsResponse> {
+    const value = await request<LocalDoubaoModelsResponse>('/local-doubao/model', {
+      method: 'PUT',
+      body: JSON.stringify({ model_id: modelId }),
+    })
+    return validateLocalDoubaoModels(value)
+  },
+
+  async logoutLocalDoubao(): Promise<LocalDoubaoStatus> {
+    const value = await request<LocalDoubaoStatus>('/local-doubao/logout', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+    if (!value || !['ready', 'not_installed', 'unsupported', 'not_logged_in', 'login_unknown'].includes(value.status)
+      || !(value.version === null || typeof value.version === 'string') || typeof value.message !== 'string') {
+      throw new ApiError(502, '本机服务版本不匹配或豆包 CLI 状态数据无效，请重启工作台。')
+    }
+    return value
+  },
+
+  async startLocalDoubaoLogin(): Promise<LocalDoubaoLoginState> {
+    const value = await request<LocalDoubaoLoginState>('/local-doubao/login', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+    return validateLocalDoubaoLoginState(value)
+  },
+
+  async getLocalDoubaoLoginState(): Promise<LocalDoubaoLoginState> {
+    const value = await request<LocalDoubaoLoginState>('/local-doubao/login')
+    return validateLocalDoubaoLoginState(value)
+  },
+
+  async cancelLocalDoubaoLogin(): Promise<LocalDoubaoLoginState> {
+    const value = await request<LocalDoubaoLoginState>('/local-doubao/login/cancel', {
+      method: 'POST',
+      body: JSON.stringify({}),
+    })
+    return validateLocalDoubaoLoginState(value)
   },
 
   async getLocalAsrStatus(): Promise<LocalAsrStatus> {

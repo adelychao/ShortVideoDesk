@@ -408,7 +408,24 @@ def task_model_settings(config: AppConfig, task_id: str) -> dict[str, Any]:
             "asr_model_id": snapshot.get("asr_model_id"),
             "model_base_url": snapshot.get("model_base_url"),
         }
-    return config.get_settings()
+    settings = config.get_settings()
+    default_profile = get_default_model_profile(config)
+    if default_profile is not None and (
+        settings.get("model_provider") == default_profile.get("provider_id")
+        and settings.get("model_id") == default_profile.get("model_id")
+        and settings.get("model_base_url") == default_profile.get("model_base_url")
+    ):
+        return {
+            **settings,
+            "model_profile_id": default_profile.get("id"),
+            "model_profile_name": default_profile.get("name"),
+            "credential_id": default_profile.get("credential_id"),
+            "legacy_provider_id": default_profile.get("legacy_provider_id") or default_profile.get("provider_id"),
+            "model_provider": default_profile.get("provider_id"),
+            "model_id": default_profile.get("model_id"),
+            "model_base_url": default_profile.get("model_base_url"),
+        }
+    return settings
 
 
 def get_transcription_step_config(database: Database, task_id: str) -> dict[str, Any] | None:

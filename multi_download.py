@@ -274,6 +274,14 @@ def download_multiplatform(value, update, *, output_root, douyin_download, verif
                 if not isinstance(info, dict):
                     raise DownloadIssue("解析器未返回视频信息", "extraction_failed")
                 info, selection_note = select_post_video(source, info)
+                update(source_metadata={
+                    "platform_id": source.platform,
+                    "source_id": source.media_id,
+                    "title": info.get("title"),
+                    "description": info.get("description"),
+                    "author": info.get("uploader") or info.get("creator") or info.get("channel"),
+                    "published_at": published_at(info),
+                })
                 update(parsed=True, page_accessible=True, title=info.get("title"), phase="下载",
                        message="作品身份已核对，正在保存视频与封面",
                        automatic_retry_count=automatic_retry_count)

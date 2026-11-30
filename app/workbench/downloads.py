@@ -16,6 +16,7 @@ from .database import Database
 
 
 ProgressCallback = Callable[..., None]
+MetadataCallback = Callable[[dict[str, object]], None]
 
 
 @dataclass(frozen=True)
@@ -100,6 +101,7 @@ def download_source(
     account_id: str | None = None,
     database: Database | None = None,
     download_quality: str | None = None,
+    metadata_callback: MetadataCallback | None = None,
 ) -> DownloadResult:
     """Download one supported public work into an isolated temporary directory."""
     initial_source = parse_source(source_text)
@@ -139,6 +141,11 @@ def download_source(
         raise ValueError("临时下载目录必须位于归档目录内")
 
     def legacy_update(**changes: object) -> None:
+        source_metadata = changes.get("source_metadata")
+        if isinstance(source_metadata, dict) and metadata_callback is not None:
+            metadata_callback(source_metadata)
+            if len(changes) == 1:
+                return
         percent = changes.get("percent")
         progress = float(percent) if isinstance(percent, (int, float)) else None
         message = changes.get("message") or changes.get("phase") or "下载处理中"

@@ -973,6 +973,8 @@ class SocialAutoUploadAdapter:
 
         if platform_id in {"douyin", "kuaishou", "wechat_channels"} and options.get("collection_name"):
             argv.extend(["--collection", str(options["collection_name"])])
+            if platform_id == "wechat_channels":
+                argv.append("--strict-collection")
         if platform_id == "baijiahao":
             declaration = options.get("baijiahao_declaration")
             if not isinstance(declaration, str) or declaration not in _BAIJIAHAO_DECLARATIONS:
@@ -982,6 +984,15 @@ class SocialAutoUploadAdapter:
             argv.extend(["--short-title", str(options["short_title"])])
         if platform_id == "wechat_channels" and options.get("save_as_draft"):
             argv.append("--draft")
+        if platform_id == "wechat_channels":
+            if options.get("declare_original"):
+                argv.append("--declare-original")
+            if options.get("content_label"):
+                argv.extend(["--content-label", str(options["content_label"])])
+            if options.get("wechat_location_id"):
+                argv.extend(["--location-id", str(options["wechat_location_id"])])
+                argv.extend(["--location", str(options["wechat_location"])])
+                argv.extend(["--location-address", str(options["wechat_location_address"])])
         if platform_id == "xiaohongshu":
             if target.get("xhs_manual_submit") and os.name != "nt":
                 return SauResult(None, "", launch_error="此设备无法打开受控的小红书发布窗口。")
@@ -1657,7 +1668,10 @@ def _normalize_video_publish_target_options(
     if platform_id in {"kuaishou", "xiaohongshu"}:
         allowed_options.add("cover_ratio")
     if platform_id == "wechat_channels":
-        allowed_options.update({"short_title", "save_as_draft"})
+        allowed_options.update({
+            "short_title", "save_as_draft", "declare_original", "content_label",
+            "wechat_location", "wechat_location_id", "wechat_location_address",
+        })
     if platform_id == "douyin":
         allowed_options.update({"declaration", "repost_source", "repost_title", "repost_id", "location", "location_id", "location_address", "location_city_code", "location_city_name", "location_search_tab_code", "douyin_creator_tags", "douyin_hot_topic", "visibility", "allow_download"})
     if platform_id == "xiaohongshu":
@@ -1692,6 +1706,22 @@ def _normalize_video_publish_target_options(
             options["short_title"] = short_title[:15]
         else:
             options.pop("short_title")
+    if platform_id == "wechat_channels":
+        location_keys = ("wechat_location", "wechat_location_id", "wechat_location_address")
+        if any(key in options for key in location_keys):
+            if not all(isinstance(options.get(key), str) and options[key].strip() for key in location_keys[:2]) or not isinstance(options.get("wechat_location_address", ""), str):
+                raise VideoPublishError("wechat_location_invalid", "视频号位置数据不完整，请重新搜索并选择位置。")
+            options["wechat_location"] = options["wechat_location"].strip()
+            options["wechat_location_id"] = options["wechat_location_id"].strip()
+            options["wechat_location_address"] = options["wechat_location_address"].strip()
+        if "declare_original" in options and type(options["declare_original"]) is not bool:
+            raise VideoPublishError("wechat_original_invalid", "视频号原创声明选项无效，请重新选择。")
+        content_label = options.get("content_label")
+        if content_label is not None and content_label not in {
+            "无需标注", "含AI生成内容", "内容为虚构剧情，仅供娱乐", "个人观点，仅供参考",
+            "内容包含营销广告", "内容为自行拍摄", "内容为转载",
+        }:
+            raise VideoPublishError("wechat_content_label_invalid", "视频号视频标注选项无效，请重新选择。")
     if platform_id == "douyin":
         if "declaration" in options:
             declaration = str(options["declaration"]).strip()
@@ -3845,6 +3875,90 @@ class VideoPublishManager:
                 if name and len(name) <= 100 and name not in names:
                     names.append(name)
         return names
+
+    def get_wechat_channels_collections(self, account_id: str) -> list[str]:
+        account = _get_account(self.database, account_id)
+        if account is None:
+            raise KeyError(account_id)
+        if account["platform_id"] != "wechat_channels" or account["status"] != "connected":
+            raise VideoPublishError("wechat_collection_account_unavailable", "请先连接要读取合集的视频号账号。", 409)
+        key = f"wechat-collections:{account_id}"
+        try:
+            with self._account_lock(account_id):
+                result = self.adapter.run(
+                    ["tencent", "list-collections", "--account", str(account["account_alias"])],
+                    lambda process: self._register_process(key, process), 90,
+                )
+        finally:
+            with self._lock:
+                self._processes.pop(key, None)
+        if result.launch_error:
+            raise VideoPublishError("wechat_collections_unavailable", result.launch_error, 409)
+        if result.timed_out or result.returncode != 0:
+            raise VideoPublishError("wechat_collections_unavailable", "无法读取该视频号账号的合集，请确认登录状态后重试。", 409)
+        marker = re.search(r"(?m)^TENCENT_COLLECTIONS_JSON:(\{[^\r\n]*\})\s*$", result.output)
+        try:
+            payload = json.loads(marker.group(1)) if marker else None
+        except (TypeError, json.JSONDecodeError, RecursionError):
+            payload = None
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            raise VideoPublishError("wechat_collections_unavailable", "视频号合集列表返回的数据无法识别，请重试。", 502)
+        names = []
+        for item in payload["items"][:100]:
+            if isinstance(item, str):
+                name = item.strip()
+                if name and len(name) <= 100 and name not in names:
+                    names.append(name)
+        return names
+
+    def search_wechat_channels_location(self, account_id: str, keyword: str) -> dict[str, object]:
+        account = _get_account(self.database, account_id)
+        if account is None:
+            raise KeyError(account_id)
+        if account["platform_id"] != "wechat_channels" or account["status"] != "connected":
+            raise VideoPublishError("wechat_location_account_unavailable", "请先连接要搜索位置的视频号账号。", 409)
+        keyword = keyword.strip()
+        if len(keyword) > 100:
+            raise VideoPublishError("wechat_location_search_invalid", "位置关键词不能超过 100 个字符。")
+        key = f"wechat-location-search:{account_id}"
+        try:
+            with self._account_lock(account_id):
+                result = self.adapter.run(
+                    ["tencent", "location-search", "--account", str(account["account_alias"]), "--keyword", keyword],
+                    lambda process: self._register_process(key, process), 90,
+                )
+        finally:
+            with self._lock:
+                self._processes.pop(key, None)
+        if result.launch_error:
+            raise VideoPublishError("wechat_location_search_unavailable", result.launch_error, 409)
+        if result.timed_out:
+            raise VideoPublishError("wechat_location_search_timeout", "视频号位置检索超时，请确认网络和登录状态后重试。", 409)
+        if result.returncode != 0:
+            detail = next((line.strip() for line in reversed(result.output.splitlines()) if line.strip()), "")
+            detail = _safe_message(detail)
+            message = f"视频号位置检索失败：{detail}" if detail else "视频号位置检索失败，请稍后重试。"
+            raise VideoPublishError("wechat_location_search_unavailable", message, 409)
+        marker = re.search(r"(?m)^TENCENT_LOCATION_SEARCH_JSON:(\{[^\r\n]*\})\s*$", result.output)
+        try:
+            payload = json.loads(marker.group(1)) if marker else None
+        except (TypeError, json.JSONDecodeError, RecursionError):
+            payload = None
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            raise VideoPublishError("wechat_location_search_unavailable", "视频号位置列表返回的数据无法识别，请重试。", 502)
+        items: list[dict[str, str]] = []
+        for item in payload["items"][:50]:
+            if not isinstance(item, dict):
+                continue
+            item_id, name, address = item.get("id"), item.get("name"), item.get("address")
+            if (not isinstance(item_id, str) or not item_id or len(item_id) > 128
+                    or not isinstance(name, str) or not name.strip() or len(name) > 160
+                    or not isinstance(address, str) or len(address) > 300):
+                continue
+            normalized = {"id": item_id, "name": name.strip(), "address": address.strip()}
+            if normalized not in items:
+                items.append(normalized)
+        return {"items": items}
 
     def search_xhs_poi(self, account_id: str, keyword: str) -> dict[str, object]:
         from .xhs_poi import XhsPoiError, search_poi

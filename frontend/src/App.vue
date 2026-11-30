@@ -115,7 +115,7 @@ onUnmounted(() => {
               <path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7Z" />
               <path d="m19.4 15 .1.1 1.2 2.1-2.1 2.1-2.1-1.2-.1-.1a7.8 7.8 0 0 1-1.7.7l-.7 2.3h-3l-.7-2.3a7.8 7.8 0 0 1-1.7-.7l-.1.1-2.1 1.2-2.1-2.1 1.2-2.1.1-.1a7.8 7.8 0 0 1-.7-1.7L3 12.6v-3l2.3-.7A7.8 7.8 0 0 1 6 7.2l-.1-.1L4.7 5l2.1-2.1 2.1 1.2.1.1a7.8 7.8 0 0 1 1.7-.7l.7-2.3h3l.7 2.3a7.8 7.8 0 0 1 1.7.7l.1-.1 2.1-1.2L21 5l-1.2 2.1-.1.1c.3.5.5 1.1.7 1.7l2.3.7v3l-2.3.7a7.8 7.8 0 0 1-1 1.7Z" />
             </svg>
-            知识库与设置
+            系统设置
           </RouterLink>
         </nav>
       </div>
@@ -132,7 +132,7 @@ onUnmounted(() => {
         </nav>
         <div class="topbar-actions">
           <RouterLink v-if="latestArticleJob" class="top-link" :to="{ name: 'article-from-text', query: { job: latestArticleJob.id } }">{{ latestArticleJob.status === 'running' ? '文章生成中 · 查看任务' : '文章生成任务' }}</RouterLink>
-          <RouterLink v-if="route.name !== 'settings'" class="top-link" to="/settings">知识库与设置</RouterLink>
+          <RouterLink v-if="route.name !== 'settings'" class="top-link" to="/settings">系统设置</RouterLink>
           <RouterLink v-else class="top-link" to="/">返回素材采集</RouterLink>
         </div>
       </header>

@@ -29,9 +29,9 @@ TEST_UID = 502
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows batch entry point")
-@pytest.mark.parametrize("failing_port", [None, "8766", "8767"])
+@pytest.mark.parametrize("failing_port", [None, "8767"])
 @pytest.mark.parametrize("use_project_venv", [False, True])
-def test_windows_stop_batch_checks_both_ports_and_reports_failure(tmp_path, failing_port, use_project_venv):
+def test_windows_stop_batch_targets_workbench_and_reports_failure(tmp_path, failing_port, use_project_venv):
     batch = tmp_path / "stop.bat"
     batch.write_bytes((stop.PROJECT_ROOT / "stop.bat").read_bytes())
     if use_project_venv:
@@ -56,7 +56,7 @@ def test_windows_stop_batch_checks_both_ports_and_reports_failure(tmp_path, fail
         ["cmd.exe", "/d", "/c", str(batch)], cwd=tmp_path, env=env,
         input="\n", capture_output=True, text=True, timeout=20, check=False,
     )
-    assert (tmp_path / "calls.txt").read_text().splitlines() == ["8766", "8767"]
+    assert (tmp_path / "calls.txt").read_text().splitlines() == ["8767"]
     assert (result.returncode == 0) is (failing_port is None)
 
 

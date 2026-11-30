@@ -6,7 +6,7 @@ import { defaultCommentAnalysisOptions, validateCommentAnalysisOptions } from '.
 
 type Section = 'learn' | 'ideas' | 'reply' | 'raw'
 type Classified = NonNullable<CommentInsights['classification_page']>[number]
-const props = withDefaults(defineProps<{ taskId: string; transcriptArtifactId: string; sourceUrl?: string; active?: boolean; hasAnalysis: boolean; analysisRevision?: string; analysisStep?: TaskStep; clockNow?: number; taskStatus: string; collectedCount?: number; commentState?: CommentCollectionState | null; busy?: boolean }>(), { active: true, collectedCount: 0, busy: false })
+const props = withDefaults(defineProps<{ taskId: string; transcriptArtifactId: string; sourceUrl?: string; active?: boolean; hasAnalysis: boolean; analysisRevision?: string; analysisStep?: TaskStep; clockNow?: number; taskStatus: string; textAiExecution?: 'cloud_api' | 'doubao_cli'; collectedCount?: number; commentState?: CommentCollectionState | null; busy?: boolean }>(), { active: true, textAiExecution: 'cloud_api', collectedCount: 0, busy: false })
 const emit = defineEmits<{ (event: 'update:selectedCommentIds', ids: string[]): void; (event: 'merged'): void; (event: 'start-analysis', options: CommentAnalysisOptions, previewRevision: string): void; (event: 'retry-analysis', id: string): void; (event: 'open-scripts'): void }>()
 const section = ref<Section>('learn')
 const tabs: Array<{ id: Section; title: string }> = [{ id: 'learn', title: '学习笔记' }, { id: 'ideas', title: '选题与复盘' }, { id: 'reply', title: '回复清单' }, { id: 'raw', title: '原始评论' }]
@@ -46,6 +46,17 @@ const rows = computed(() => result.value?.classification_page ?? [])
 const total = computed(() => result.value?.classification_total ?? 0)
 const page = computed(() => Math.floor(offset.value / 50) + 1)
 const pages = computed(() => Math.max(1, Math.ceil(total.value / 50)))
+const candidateOriginalCount = computed(() => {
+  const coverage = result.value?.coverage
+  if (!coverage) return 0
+  return coverage.candidate_original_count ?? Math.max(0, coverage.original_count - coverage.not_selected_original_count)
+})
+const unanalysedCandidateCount = computed(() => {
+  const coverage = result.value?.coverage
+  if (!coverage) return 0
+  return coverage.unanalysed_candidate_original_count ?? Math.max(0, candidateOriginalCount.value - coverage.analyzed_original_count)
+})
+const hasCoverageUsage = computed(() => result.value?.coverage?.usage_available !== false)
 const isRunning = computed(() => ['queued', 'running'].includes(props.analysisStep?.status ?? ''))
 const analysisElapsed = computed(() => {
   const start = Date.parse(props.analysisStep?.started_at ?? '')
@@ -187,7 +198,7 @@ onBeforeUnmount(() => { controller?.abort(); sequence++; settingsSequence++; pre
   <section class="panel panel-pad insights" aria-labelledby="insight-title">
     <div class="insight-head"><div><h2 id="insight-title">评论洞察</h2><p class="helper">本次采集的公开评论 · 楼中楼正文以实际采集范围为准</p></div><span class="insight-badge">{{ isRunning ? '分析中' : result ? '分析结果' : loading ? '正在读取' : error ? '读取失败' : '尚未分析' }}</span></div>
     <div class="metrics"><span><strong>{{ (commentState?.collected_count ?? collectedCount).toLocaleString('zh-CN') }}</strong> 条已采集</span><span v-if="commentState?.page_count"><strong>{{ commentState.page_count }}</strong> 页</span><span v-if="result"><strong>{{ (result.processed_comment_count ?? 0).toLocaleString('zh-CN') }}</strong> 条已分析</span><span v-if="commentState?.stop_reason">{{ commentState.stop_reason }}</span></div>
-    <div v-if="result?.coverage" class="metrics"><span>不同文本 {{ result.coverage.unique_text_count }}</span><span>已尝试 {{ result.coverage.attempted_original_count }} 条</span><span>未完成分析 {{ result.coverage.unanalysed_original_count }} 条</span><span>未选入候选 {{ result.coverage.not_selected_original_count }} 条</span><span>完成 {{ result.coverage.completed_batches }} / {{ result.coverage.total_batches }} 批</span><span>输入 {{ result.coverage.input_tokens }} · 输出 {{ result.coverage.output_tokens }} Token</span><span>估算 {{ result.coverage.estimated_cost_cny }} / {{ result.coverage.budget_cny }} 元{{ result.coverage.unknown_cost ? ' · 存在未知费用' : '' }}</span><span v-if="result.coverage.stop_reason">{{ result.coverage.stop_reason }}</span></div>
+    <div v-if="result?.coverage" class="metrics"><span>去重后文本 {{ result.coverage.unique_text_count }}</span><span>模型候选文本 {{ result.coverage.candidate_text_count }}</span><span>候选原评论 {{ candidateOriginalCount.toLocaleString('zh-CN') }}</span><span>已尝试 {{ result.coverage.attempted_original_count.toLocaleString('zh-CN') }} 条</span><span>候选未完成分析 {{ unanalysedCandidateCount.toLocaleString('zh-CN') }} 条</span><span>未选入候选 {{ result.coverage.not_selected_original_count.toLocaleString('zh-CN') }} 条</span><span v-if="result.coverage.empty_text_original_count">空文本未纳入 {{ result.coverage.empty_text_original_count.toLocaleString('zh-CN') }} 条</span><span v-if="result.coverage.excluded_by_candidate_limit_original_count">超出候选范围 {{ result.coverage.excluded_by_candidate_limit_original_count.toLocaleString('zh-CN') }} 条</span><span>完成 {{ result.coverage.completed_batches }} / {{ result.coverage.total_batches }} 批</span><span v-if="textAiExecution === 'doubao_cli' || !hasCoverageUsage">Token 用量与费用未知</span><template v-else><span>输入 {{ result.coverage.input_tokens }} · 输出 {{ result.coverage.output_tokens }} Token</span><span>估算 {{ result.coverage.estimated_cost_cny }} / {{ result.coverage.budget_cny }} 元{{ result.coverage.unknown_cost ? ' · 存在未知费用' : '' }}</span></template><span v-if="result.coverage.stop_reason">{{ result.coverage.stop_reason }}</span></div>
     <p v-if="isRunning" class="helper">{{ analysisStep?.message }}<template v-if="analysisElapsed"> · 本次分析已用 {{ analysisElapsed }}</template> · 正在展示最近保存的结果。</p>
     <button v-if="result?.coverage?.stop_reason?.includes('预算') && !result.coverage.unknown_cost && analysisStep?.status === 'partial'" class="button button-secondary button-small configure-button" type="button" @click="openContinue">调整预算并继续</button>
     <div v-if="continueOpen && result?.coverage" class="analysis-empty"><p>继续处理相同的候选与批次，已保存结果将按匹配条件复用。</p><label>总费用预算（元） <input v-model.number="continueBudget" class="input" type="number" :min="result.coverage.budget_cny" step="0.01" /></label><label>总 Token 预算 <input v-model.number="continueTokens" class="input" type="number" :min="result.coverage.token_budget" step="1000" /></label><label class="consent"><input v-model="continueAuthorized" type="checkbox" /> 我同意使用调整后的预算继续分析。</label><button class="button button-small" type="button" :disabled="!continueAuthorized || continueBusy || continueBudget < result.coverage.budget_cny || continueTokens < result.coverage.token_budget" @click="continueAnalysis">{{ continueBusy ? '正在提交…' : '确认继续' }}</button></div>
@@ -199,21 +210,24 @@ onBeforeUnmount(() => { controller?.abort(); sequence++; settingsSequence++; pre
     <div v-if="section !== 'raw' && !result && !loading && !error" class="analysis-empty">
       <h3>{{ isRunning ? '正在分析评论' : '评论洞察尚未生成' }}</h3>
       <p v-if="isRunning">{{ analysisStep?.message || '正在处理已采集评论，完成后结果会显示在这里。' }}</p>
-      <template v-else-if="retryable || analysisStep?.error_code === 'comments_analysis_stale'"><p>旧分析未完成。新分析会按新设置重新处理，旧批次不会自动复用；旧请求可能已经产生费用，请先核对调用记录。</p><button class="button button-secondary button-small" type="button" :disabled="!canStart || busy || !collectedCount" @click="configure = !configure">配置新的预算分析</button></template>
+      <template v-else-if="retryable || analysisStep?.error_code === 'comments_analysis_stale'"><p>{{ textAiExecution === 'doubao_cli' ? '旧分析未完成。新分析不会自动复用旧批次；豆包端的实际用量与费用未知。' : '旧分析未完成。新分析会按新设置重新处理，旧批次不会自动复用；旧请求可能已经产生费用，请先核对调用记录。' }}</p><button class="button button-secondary button-small" type="button" :disabled="!canStart || busy || !collectedCount" @click="configure = !configure">{{ textAiExecution === 'doubao_cli' ? '配置新的评论筛选' : '配置新的预算分析' }}</button></template>
       <template v-else><p>可先估算评论范围，再确认模型、单价和预算。</p><button class="button button-secondary button-small" type="button" :disabled="!canStart || busy || !collectedCount" @click="configure = !configure">配置分析</button></template>
     </div>
     <button v-if="result && !isRunning && canStart" class="button button-secondary button-small configure-button" type="button" @click="configure = !configure">{{ configure ? '收起分析配置' : '新建分析' }}</button>
     <div v-if="configure && section !== 'raw'" class="analysis-empty">
-      <p v-if="retryable || analysisStep?.error_code === 'comments_analysis_stale'">旧请求可能已经产生费用；新分析不自动复用旧批次，请先核对调用记录。</p>
+      <p v-if="(retryable || analysisStep?.error_code === 'comments_analysis_stale') && textAiExecution === 'doubao_cli'">旧豆包 CLI 请求可能仍在处理；新分析不自动复用旧批次，用量与费用未知。</p>
+      <p v-else-if="retryable || analysisStep?.error_code === 'comments_analysis_stale'">旧请求可能已经产生费用；新分析不自动复用旧批次，请先核对调用记录。</p>
       <p v-if="settingsLoading" role="status">正在读取评论分析设置…</p>
       <p v-if="settingsError" role="alert">{{ settingsError }} <button class="text-button" type="button" @click="loadAnalysisSettings">重试读取</button></p>
-      <p v-if="settingsReady">使用全局设置：{{ options.mode === 'economy' ? '经济模式' : '全量模式' }} · 每批最多 {{ options.batch_size }} 条 · {{ options.mode === 'economy' ? `最多 ${options.candidate_limit} 种文本 · ` : '' }}预算 {{ options.budget_cny }} 元 / {{ options.token_budget }} Token · 每批输出最多 {{ options.max_output_tokens }} Token · 输入 / 输出单价 {{ options.input_price_per_million }} / {{ options.output_price_per_million }} 元/百万 Token。</p>
+      <p v-if="settingsReady && textAiExecution === 'doubao_cli'">使用全局评论分析设置：{{ options.mode === 'economy' ? `经济模式，最多 ${options.candidate_limit} 种文本 · ` : '全量模式 · ' }}每批最多 {{ options.batch_size }} 条。豆包 CLI 模式不执行金额或 Token 预算限制，用量和费用未知。</p>
+      <p v-else-if="settingsReady">使用全局设置：{{ options.mode === 'economy' ? '经济模式' : '全量模式' }} · 每批最多 {{ options.batch_size }} 条 · {{ options.mode === 'economy' ? `最多 ${options.candidate_limit} 种文本 · ` : '' }}预算 {{ options.budget_cny }} 元 / {{ options.token_budget }} Token · 每批输出最多 {{ options.max_output_tokens }} Token · 输入 / 输出单价 {{ options.input_price_per_million }} / {{ options.output_price_per_million }} 元/百万 Token。</p>
       <RouterLink class="text-button" :to="{ name: 'settings', query: { tab: 'comments' } }">前往评论分析设置 →</RouterLink>
       <button class="button button-secondary button-small" type="button" :disabled="!settingsReady || previewBusy || busy" @click="previewAnalysis">{{ previewBusy ? '正在估算…' : '预览分析范围' }}</button>
       <p v-if="previewError" role="alert">{{ previewError }} <button class="text-button" type="button" @click="previewAnalysis">重试预览</button></p>
-      <p v-if="preview">{{ preview.original_count }} 条原评论 · {{ preview.unique_text_count }} 种文本 · 模型候选 {{ preview.candidate_text_count }} 种文本 / {{ preview.candidate_original_count }} 条原评论 · 预计 {{ preview.estimated_batch_count }} 批。按每批用满输出上限估算：输入约 {{ preview.estimated_input_tokens }} Token、输出最多约 {{ preview.estimated_max_output_tokens }} Token、约 {{ preview.estimated_upper_cost_cny }} 元。{{ preview.estimate_note }}</p>
-      <p v-if="preview && (preview.estimated_upper_cost_cny > options.budget_cny || preview.estimated_input_tokens + preview.estimated_max_output_tokens > options.token_budget)">按上述保守估算，处理全部候选可能超过当前预算；达到预算时将保留已完成结果并停止发送。</p>
-      <label class="consent"><input v-model="authorized" type="checkbox" /> 我已核对模型单价、预算和发送范围，同意本次分析。</label>
+      <p v-if="preview && textAiExecution === 'doubao_cli'">{{ preview.original_count }} 条原评论 · {{ preview.unique_text_count }} 种文本 · 模型候选 {{ preview.candidate_text_count }} 种文本 / {{ preview.candidate_original_count }} 条原评论 · 预计 {{ preview.estimated_batch_count }} 批。将发送本次采集的评论给豆包 CLI；工作台不限制预算，用量与费用未知。</p>
+      <p v-else-if="preview">{{ preview.original_count }} 条原评论 · {{ preview.unique_text_count }} 种文本 · 模型候选 {{ preview.candidate_text_count }} 种文本 / {{ preview.candidate_original_count }} 条原评论 · 预计 {{ preview.estimated_batch_count }} 批。按每批用满输出上限估算：输入约 {{ preview.estimated_input_tokens }} Token、输出最多约 {{ preview.estimated_max_output_tokens }} Token、约 {{ preview.estimated_upper_cost_cny }} 元。{{ preview.estimate_note }}</p>
+      <p v-if="preview && textAiExecution === 'cloud_api' && (preview.estimated_upper_cost_cny > options.budget_cny || preview.estimated_input_tokens + preview.estimated_max_output_tokens > options.token_budget)">按上述保守估算，处理全部候选可能超过当前预算；达到预算时将保留已完成结果并停止发送。</p>
+      <label class="consent"><input v-model="authorized" type="checkbox" /> {{ textAiExecution === 'doubao_cli' ? '我确认将本次采集到的评论发送给豆包 CLI 进行筛选。' : '我已核对模型单价、预算和发送范围，同意本次分析。' }}</label>
       <button class="button button-small" type="button" :disabled="!settingsReady || !authorized || !preview || busy" @click="start">{{ busy ? '正在提交…' : '开始分析' }}</button>
     </div>
     <template v-if="result">

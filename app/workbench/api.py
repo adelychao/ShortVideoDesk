@@ -16,6 +16,7 @@ import sys
 import threading
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import date, datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, AsyncIterator, Literal
@@ -81,6 +82,17 @@ from .article_image_generation import ArticleImageError, ensure_legacy_image_pro
 from .article_vector_generation import VectorIllustrationError, generate_vector_illustration
 from .image_storage import image_directory, remove_registered_image, resolve_article_image, store_image
 from .runner import RunnerError, TaskRunner, get_default_runner, _hash_file
+from .task_timing import main_workflow_steps, main_workflow_timing
+from .knowledge_card_options import (
+    CLOUD_API as KNOWLEDGE_CARD_CLOUD_API,
+    DOUBAO_CLI as KNOWLEDGE_CARD_DOUBAO_CLI,
+    TEXT_AI_STEPS,
+    get_step_options as get_text_ai_step_options,
+    get_text_ai_execution,
+    get_task_options as get_knowledge_card_task_options,
+    reauthorize_cli_retry,
+    validate_options as validate_knowledge_card_options,
+)
 from multi_sources import PLATFORMS, Source, parse_source
 from .credentials import (
     CredentialStoreUnavailable,
@@ -113,6 +125,7 @@ from .providers import (
     list_provider_presets,
     lookup_model_capability,
 )
+from .providers import doubao_cli, doubao_cli_login
 from .config import _validate_model_base_url
 from .script_styles import (
     MAX_SELECTED_SCRIPT_STYLES,
@@ -248,6 +261,10 @@ class CreateTaskRequest(BaseModel):
     platform_access_mode: str = Field(default="anonymous", pattern="^(anonymous|account)$")
     platform_account_id: str | None = Field(default=None, min_length=1, max_length=64)
     model_profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+    knowledge_card_execution: Literal["cloud_api", "doubao_cli"] = "cloud_api"
+    knowledge_card_cli_authorized: bool = False
+    text_ai_execution: Literal["cloud_api", "doubao_cli"] | None = None
+    text_ai_cli_authorized: bool | None = None
     consents: list[StepConsentRequest] = Field(default_factory=list, max_length=16)
 
 
@@ -295,6 +312,7 @@ class WorkbenchSettingsRequest(BaseModel):
     obsidian_output_directories: list[ObsidianOutputDirectoryRequest] | None = Field(default=None, max_length=20)
     model_provider: str | None = Field(default=None, max_length=64)
     model_id: str | None = Field(default=None, max_length=128)
+    doubao_cli_model_id: str | None = Field(default=None, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
     asr_model_id: str | None = Field(default=None, max_length=128)
     model_base_url: str | None = Field(default=None, max_length=2048)
     vector_search_enabled: bool = False
@@ -325,6 +343,12 @@ class ModelConnectionRequest(BaseModel):
     model_id: str | None = Field(default=None, min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
     model_base_url: str | None = Field(default=None, max_length=2048)
     profile_id: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+class DoubaoModelSelectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    model_id: str = Field(min_length=1, max_length=128, pattern=r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 
 
 class ModelProfileRequest(BaseModel):
@@ -652,6 +676,19 @@ class VideoPublishOptionsRequest(BaseModel):
     collection_name: str | None = Field(default=None, max_length=100)
     short_title: str | None = Field(default=None, max_length=15)
     save_as_draft: bool | None = None
+    declare_original: bool | None = None
+    content_label: Literal[
+        "无需标注",
+        "含AI生成内容",
+        "内容为虚构剧情，仅供娱乐",
+        "个人观点，仅供参考",
+        "内容包含营销广告",
+        "内容为自行拍摄",
+        "内容为转载",
+    ] | None = None
+    wechat_location: str | None = Field(default=None, max_length=160)
+    wechat_location_id: str | None = Field(default=None, max_length=128)
+    wechat_location_address: str | None = Field(default=None, max_length=300)
     schedule_at_override: str | None = Field(default=None, max_length=32)
 
 
@@ -789,6 +826,7 @@ class StructureAnalysisRequest(BaseModel):
     ocr_artifact_id: str | None = Field(default=None, min_length=1, max_length=128)
     provider_id: str = Field(min_length=1, max_length=128)
     model_id: str = Field(min_length=1, max_length=256)
+    execution: Literal["cloud_api", "doubao_cli"] = "cloud_api"
     authorized: bool
 
 
@@ -825,6 +863,8 @@ class RetryStepRequest(BaseModel):
     source_url: str | None = Field(default=None, min_length=8, max_length=4096)
     ocr_action: Literal["continue", "restart"] | None = None
     transcription_authorized: bool | None = None
+    knowledge_card_cli_authorized: bool | None = None
+    text_ai_cli_authorized: bool | None = None
     download_quality: Literal["720p"] | None = None
 
 
@@ -967,7 +1007,11 @@ def _validate_step_consents(
     consents: list[StepConsentRequest],
     *, transcription_mode: str = 'cloud', ocr_mode: str = 'cloud',
     profile: dict[str, Any] | None = None,
+    knowledge_card_execution: str = KNOWLEDGE_CARD_CLOUD_API,
+    local_ai_steps: set[str] | None = None,
 ) -> list[StepConsentRequest]:
+    if local_ai_steps is None:
+        local_ai_steps = {StepKind.KNOWLEDGE_CARDS.value} if knowledge_card_execution == KNOWLEDGE_CARD_DOUBAO_CLI else set()
     model_step_kinds = {
         StepKind.TRANSCRIBE.value: "audio",
         StepKind.OCR.value: "text",
@@ -978,7 +1022,8 @@ def _validate_step_consents(
     }
     requested_model_steps = [step for step in requested_steps if step in model_step_kinds
                              and not (step == StepKind.TRANSCRIBE.value and transcription_mode == 'local')
-                             and not (step == StepKind.OCR.value and ocr_mode == 'local')]
+                             and not (step == StepKind.OCR.value and ocr_mode == 'local')
+                             and step not in local_ai_steps]
     if len(set(requested_steps)) != len(requested_steps):
         raise HTTPException(status_code=422, detail="任务步骤不能重复。")
     if not requested_model_steps:
@@ -1184,12 +1229,124 @@ def get_config(request: Request) -> dict[str, object]:
     }
 
 
+@_router.get("/local-doubao/status", dependencies=[Depends(_same_origin)])
+def local_doubao_status() -> dict[str, str | None]:
+    """Return local CLI readiness without exposing account details."""
+    return doubao_cli.get_doubao_cli_status()
+
+
+def _local_doubao_error_detail(code: str) -> str:
+    return {
+        "doubao_cli_not_installed": "未检测到可运行的豆包 CLI，请检查本机安装。",
+        "doubao_cli_unsupported": "当前豆包 CLI 版本不受支持，请更新后重试。",
+        "doubao_not_logged_in": "豆包 CLI 尚未登录，请先扫码登录。",
+        "doubao_model_unavailable": "所选豆包模型不属于当前登录账号，请刷新模型列表并重新保存默认模型。",
+        "doubao_tasks_running": "豆包 CLI 正在执行任务，请结束后再退出登录。",
+        "doubao_logout_in_progress": "豆包正在退出登录，请稍后重试。",
+        "doubao_logout_failed": "豆包退出登录失败，请刷新状态后重试。",
+        "doubao_cli_busy": "豆包 CLI 正忙，请稍后重试。",
+        "doubao_login_unknown": "无法确认豆包登录状态，请刷新状态后重试。",
+        "provider_timeout": "豆包 CLI 操作超时，请稍后重试。",
+        "provider_unavailable": "豆包 CLI 当前不可用，请检查登录状态后重试。",
+        "invalid_provider_response": "无法读取豆包模型列表，请更新 CLI 后重试。",
+    }.get(code, "豆包 CLI 操作失败，请刷新状态后重试。")
+
+
+def _local_doubao_model_payload(runner: TaskRunner, items: list[dict[str, object]]) -> dict[str, object]:
+    default_model = next((item["id"] for item in items if item.get("is_default") is True), None)
+    saved_model = runner.config.get_settings().get("doubao_cli_model_id")
+    try:
+        selected_model = doubao_cli.resolve_model_id(saved_model, items)
+        selection_valid = True
+    except doubao_cli.DoubaoCliError:
+        selected_model = None
+        selection_valid = False
+    return {
+        "items": items,
+        "selected_model_id": selected_model,
+        "cli_default_model_id": default_model,
+        "saved_model_id": saved_model,
+        "selection_valid": selection_valid,
+    }
+
+
+@_router.get("/local-doubao/models", dependencies=[Depends(_same_origin)])
+def get_local_doubao_models(request: Request) -> dict[str, object]:
+    runner = _runner(request)
+    try:
+        items = doubao_cli.list_models()
+    except doubao_cli.DoubaoCliError as exc:
+        status_code = 409 if exc.code in {"doubao_not_logged_in", "doubao_model_unavailable"} else 503
+        raise HTTPException(status_code=status_code, detail=_local_doubao_error_detail(exc.code)) from None
+    return _local_doubao_model_payload(runner, items)
+
+
+@_router.put("/local-doubao/model", dependencies=[Depends(_same_origin)])
+def save_local_doubao_model(body: DoubaoModelSelectionRequest, request: Request) -> dict[str, object]:
+    runner = _runner(request)
+    try:
+        items = doubao_cli.list_models()
+        if body.model_id not in {item["id"] for item in items}:
+            raise doubao_cli.DoubaoCliError("doubao_model_unavailable")
+        runner.config.update_settings({"doubao_cli_model_id": body.model_id})
+    except doubao_cli.DoubaoCliError as exc:
+        status_code = 409 if exc.code in {"doubao_not_logged_in", "doubao_model_unavailable"} else 503
+        raise HTTPException(status_code=status_code, detail=_local_doubao_error_detail(exc.code)) from None
+    except (OSError, TypeError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=_safe_error(exc)) from exc
+    return _local_doubao_model_payload(runner, items)
+
+
+@_router.post("/local-doubao/logout", dependencies=[Depends(_same_origin)])
+def logout_local_doubao() -> dict[str, str | None]:
+    login_state = doubao_cli_login.get_login_state()
+    if login_state.get("status") in {"starting", "awaiting_scan"}:
+        raise HTTPException(status_code=409, detail="豆包登录流程正在进行，请先取消登录后再退出。")
+    try:
+        return doubao_cli.logout()
+    except doubao_cli.DoubaoCliError as exc:
+        status_code = 409 if exc.code in {"doubao_tasks_running", "doubao_cli_busy", "doubao_logout_in_progress"} else 503
+        raise HTTPException(status_code=status_code, detail=_local_doubao_error_detail(exc.code)) from None
+
+
+@_router.post("/local-doubao/login", dependencies=[Depends(_same_origin)])
+def start_local_doubao_login() -> dict[str, object]:
+    """Start one user-requested Doubao CLI QR login session."""
+    return doubao_cli_login.start_login()
+
+
+@_router.get("/local-doubao/login", dependencies=[Depends(_same_origin)])
+def get_local_doubao_login_state() -> dict[str, object]:
+    return doubao_cli_login.get_login_state()
+
+
+@_router.get("/local-doubao/login/qr", dependencies=[Depends(_same_origin_qr)])
+def get_local_doubao_login_qr() -> Response:
+    image = doubao_cli_login.get_login_qr()
+    if image is None:
+        raise HTTPException(status_code=404, detail="豆包登录二维码尚未生成或已失效。")
+    return Response(
+        content=image,
+        media_type="image/png",
+        headers={
+            "Cache-Control": "no-store",
+            "Pragma": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@_router.post("/local-doubao/login/cancel", dependencies=[Depends(_same_origin)])
+def cancel_local_doubao_login() -> dict[str, object]:
+    return doubao_cli_login.cancel_login()
+
+
 @_router.put("/config", dependencies=[Depends(_same_origin)])
 def put_config(body: WorkbenchSettingsRequest, request: Request) -> dict[str, object]:
     runner = _runner(request)
     try:
         settings_values = body.model_dump()
-        for field in ("script_style_templates", "video_publish_cover_root", "article_image_root", "comment_analysis_options", "obsidian_output_directories"):
+        for field in ("script_style_templates", "video_publish_cover_root", "article_image_root", "comment_analysis_options", "obsidian_output_directories", "doubao_cli_model_id"):
             if field not in body.model_fields_set:
                 settings_values.pop(field, None)
         saved = runner.config.update_settings(settings_values)
@@ -1667,6 +1824,51 @@ def create_task(body: CreateTaskRequest, request: Request) -> dict[str, object]:
             raise HTTPException(status_code=422, detail=_safe_error(exc)) from exc
     elif body.script_style_ids:
         raise HTTPException(status_code=422, detail="未选择生成口播稿时，不能提交风格模板选择。")
+    text_ai_execution = body.text_ai_execution or body.knowledge_card_execution
+    text_ai_cli_authorized = (
+        body.text_ai_cli_authorized
+        if body.text_ai_cli_authorized is not None
+        else body.knowledge_card_cli_authorized
+    )
+    has_knowledge_cards = StepKind.KNOWLEDGE_CARDS.value in requested
+    has_text_ai_steps = any(step in TEXT_AI_STEPS for step in requested)
+    text_ai_execution_scope = "text_ai" if body.text_ai_execution is not None else "knowledge_cards"
+    configured_text_ai_steps = (
+        set(TEXT_AI_STEPS)
+        if text_ai_execution_scope == "text_ai"
+        else {StepKind.KNOWLEDGE_CARDS.value}
+    )
+    locally_executed_steps = (
+        configured_text_ai_steps.intersection(requested)
+        if text_ai_execution == KNOWLEDGE_CARD_DOUBAO_CLI
+        else set()
+    )
+    if (
+        body.text_ai_execution is not None
+        and body.knowledge_card_execution != KNOWLEDGE_CARD_CLOUD_API
+        and body.knowledge_card_execution != body.text_ai_execution
+    ):
+        raise HTTPException(status_code=422, detail="文本 AI 执行方式字段不一致，请刷新页面后重试。")
+    try:
+        validate_knowledge_card_options(
+            text_ai_execution,
+            text_ai_cli_authorized,
+            has_text_ai_steps if text_ai_execution_scope == "text_ai" else has_knowledge_cards,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="请检查文本 AI 执行方式及本次材料发送授权。") from exc
+    if text_ai_execution == KNOWLEDGE_CARD_DOUBAO_CLI and locally_executed_steps:
+        cli_status = doubao_cli.get_doubao_cli_status()
+        if cli_status.get("status") != "ready":
+            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+        try:
+            current_settings = runner.config.get_settings()
+            doubao_cli.resolve_model_id(
+                current_settings.get("doubao_cli_model_id"),
+                doubao_cli.list_models(),
+            )
+        except doubao_cli.DoubaoCliError as exc:
+            raise HTTPException(status_code=409, detail=_local_doubao_error_detail(exc.code)) from None
     model_profile = get_model_profile(runner.config, body.model_profile_id) if body.model_profile_id else None
     if body.model_profile_id and model_profile is None:
         raise HTTPException(status_code=422, detail="所选模型配置档不存在或已删除，请重新选择。")
@@ -1677,6 +1879,8 @@ def create_task(body: CreateTaskRequest, request: Request) -> dict[str, object]:
         transcription_mode=body.transcription_mode,
         ocr_mode=body.ocr_mode,
         profile=model_profile,
+        knowledge_card_execution=text_ai_execution,
+        local_ai_steps=locally_executed_steps,
     )
     if body.ocr_mode == 'local' and StepKind.OCR.value in requested and not local_ocr.status()['ready']:
         raise HTTPException(status_code=409, detail='本地 OCR 依赖或模型未准备完成，请重新安装项目依赖。')
@@ -1709,6 +1913,9 @@ def create_task(body: CreateTaskRequest, request: Request) -> dict[str, object]:
                 body.upload_id,
                 local_source_id=body.local_source_id,
                 step_kinds=[StepKind(step) for step in requested],
+                knowledge_card_execution=text_ai_execution,
+                knowledge_card_cli_authorized=text_ai_cli_authorized,
+                text_ai_execution_scope=text_ai_execution_scope,
             )
             if script_style_snapshot is not None:
                 save_task_script_style_snapshot(runner.database, task.id, script_style_snapshot)
@@ -1781,6 +1988,9 @@ def create_task(body: CreateTaskRequest, request: Request) -> dict[str, object]:
             allow_first_frame=body.allow_first_frame,
             step_kinds=[StepKind(step) for step in requested],
             comment_sort_order=body.comment_sort_order,
+            knowledge_card_execution=text_ai_execution,
+            knowledge_card_cli_authorized=text_ai_cli_authorized,
+            text_ai_execution_scope=text_ai_execution_scope,
         )
         if body.comment_analysis_options is not None:
             from .comment_analysis_policy import save_options
@@ -2004,11 +2214,18 @@ def start_task_comment_analysis(
     request: Request,
 ) -> dict[str, object]:
     if not body.authorized:
-        raise HTTPException(status_code=422, detail="请先确认将当前已采集评论发送给文本模型并承担可能产生的费用。")
+        raise HTTPException(status_code=422, detail="请先确认将当前已采集评论发送给所选 AI 执行端。")
     runner = _runner(request)
     if runner.repository.get_task(task_id) is None:
         raise HTTPException(status_code=404, detail="任务不存在。")
-    if not _task_model_configuration_ready(runner, task_id):
+    task_ai_options = get_text_ai_step_options(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value)
+    if task_ai_options["execution"] == KNOWLEDGE_CARD_DOUBAO_CLI:
+        cli_status = doubao_cli.get_doubao_cli_status()
+        if cli_status.get("status") != "ready":
+            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+        if not reauthorize_cli_retry(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value):
+            raise HTTPException(status_code=409, detail="此任务未保存豆包 CLI 执行配置，请刷新后重试。")
+    elif not _task_model_configuration_ready(runner, task_id):
         raise HTTPException(status_code=409, detail="原任务所用模型配置或 API Key 当前不可用。")
     options = body.options.model_dump() if body.options else None
     if options is not None:
@@ -2027,8 +2244,16 @@ def start_task_comment_analysis(
 @_router.post("/tasks/{task_id}/steps/{step_id}/continue-comment-analysis", status_code=202, dependencies=[Depends(_same_origin)])
 def continue_task_comment_analysis(task_id: str, step_id: str, body: ContinueCommentAnalysisRequest, request: Request) -> dict[str, object]:
     if not body.authorized:
-        raise HTTPException(status_code=422, detail="请先确认新的分析预算。")
+        raise HTTPException(status_code=422, detail="请先确认继续发送评论进行分析。")
     runner = _runner(request)
+    task_ai_options = get_text_ai_step_options(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value)
+    cli_execution = task_ai_options["execution"] == KNOWLEDGE_CARD_DOUBAO_CLI
+    if cli_execution:
+        cli_status = doubao_cli.get_doubao_cli_status()
+        if cli_status.get("status") != "ready":
+            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+        if not reauthorize_cli_retry(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value):
+            raise HTTPException(status_code=409, detail="此任务未保存豆包 CLI 执行配置，请刷新后重试。")
     with runner._lock:
         task = runner.repository.get_task(task_id)
         step = next((item for item in task.steps if item.id == step_id), None) if task else None
@@ -2040,14 +2265,15 @@ def continue_task_comment_analysis(task_id: str, step_id: str, body: ContinueCom
                 raise HTTPException(status_code=409, detail="旧版分析不支持调整预算续跑。")
             options = json.loads(row['options_json'])
             runs = connection.execute('SELECT status, usage_json FROM model_runs WHERE task_id=? AND step_id=?', (task_id, step_id)).fetchall()
-            for run in runs:
-                usage = _json_object(run['usage_json'])
-                if run['status'] != 'completed' or not isinstance(usage.get('input_tokens'), int) or not isinstance(usage.get('output_tokens'), int):
-                    raise HTTPException(status_code=409, detail="有调用费用未知，暂不能自动续跑，请先核对服务商记录。")
-            if body.budget_cny < float(options['budget_cny']) or body.token_budget < int(options['token_budget']):
-                raise HTTPException(status_code=422, detail="续跑预算不能低于原预算。")
-            options.update({'budget_cny': body.budget_cny, 'token_budget': body.token_budget})
-            connection.execute('UPDATE comment_analysis_options SET options_json=? WHERE task_id=? AND step_id=?', (json.dumps(options, ensure_ascii=False, sort_keys=True, separators=(',', ':')), task_id, step_id))
+            if not cli_execution:
+                for run in runs:
+                    usage = _json_object(run['usage_json'])
+                    if run['status'] != 'completed' or not isinstance(usage.get('input_tokens'), int) or not isinstance(usage.get('output_tokens'), int):
+                        raise HTTPException(status_code=409, detail="有调用费用未知，暂不能自动续跑，请先核对服务商记录。")
+                if body.budget_cny < float(options['budget_cny']) or body.token_budget < int(options['token_budget']):
+                    raise HTTPException(status_code=422, detail="续跑预算不能低于原预算。")
+                options.update({'budget_cny': body.budget_cny, 'token_budget': body.token_budget})
+                connection.execute('UPDATE comment_analysis_options SET options_json=? WHERE task_id=? AND step_id=?', (json.dumps(options, ensure_ascii=False, sort_keys=True, separators=(',', ':')), task_id, step_id))
         try:
             runner.retry_step(task_id, step_id)
         except RunnerError as exc:
@@ -2235,7 +2461,14 @@ def generate_scripts_from_selection(
     task = runner.repository.get_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在。")
-    if not _task_model_configuration_ready(runner, task_id):
+    task_ai_options = get_text_ai_step_options(runner.database, task_id, StepKind.GENERATE_SCRIPTS.value)
+    if task_ai_options["execution"] == KNOWLEDGE_CARD_DOUBAO_CLI:
+        cli_status = doubao_cli.get_doubao_cli_status()
+        if cli_status.get("status") != "ready":
+            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+        if not reauthorize_cli_retry(runner.database, task_id, StepKind.GENERATE_SCRIPTS.value):
+            raise HTTPException(status_code=409, detail="此任务未保存豆包 CLI 执行配置，请刷新后重试。")
+    elif not _task_model_configuration_ready(runner, task_id):
         raise HTTPException(status_code=409, detail="原任务所用模型配置或 API Key 当前不可用。")
     try:
         style_snapshot = (
@@ -2295,13 +2528,34 @@ def generate_structure_from_selection(task_id: str, body: StructureAnalysisReque
     task = runner.repository.get_task(task_id)
     if task is None:
         raise HTTPException(status_code=404, detail="任务不存在。")
-    settings = task_model_settings(runner.config, task_id)
-    if not _task_model_configuration_ready(runner, task_id):
-        raise HTTPException(status_code=409, detail="原任务所用模型配置或 API Key 当前不可用。")
-    if body.provider_id != settings.get("model_provider") or body.model_id != settings.get("model_id"):
-        raise HTTPException(status_code=409, detail="模型配置已变化，请刷新后重新确认。")
+    if body.execution == KNOWLEDGE_CARD_DOUBAO_CLI:
+        cli_status = doubao_cli.get_doubao_cli_status()
+        if cli_status.get("status") != "ready":
+            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+        try:
+            selected_model = doubao_cli.resolve_model_id(
+                runner.config.get_settings().get("doubao_cli_model_id"),
+                doubao_cli.list_models(),
+            )
+        except doubao_cli.DoubaoCliError as exc:
+            raise HTTPException(status_code=409, detail=_local_doubao_error_detail(exc.code)) from None
+        if body.provider_id != KNOWLEDGE_CARD_DOUBAO_CLI or body.model_id != selected_model:
+            raise HTTPException(status_code=409, detail="豆包 CLI 模型配置已变化，请刷新后重新确认。")
+    else:
+        settings = task_model_settings(runner.config, task_id)
+        if not _task_model_configuration_ready(runner, task_id):
+            raise HTTPException(status_code=409, detail="原任务所用模型配置或 API Key 当前不可用。")
+        if body.provider_id != settings.get("model_provider") or body.model_id != settings.get("model_id"):
+            raise HTTPException(status_code=409, detail="模型配置已变化，请刷新后重新确认。")
     try:
-        step_id = runner.enqueue_followup_structure(task_id, transcript_artifact_id=body.transcript_artifact_id, ocr_artifact_id=body.ocr_artifact_id, provider_id=body.provider_id, model_id=body.model_id)
+        step_id = runner.enqueue_followup_structure(
+            task_id,
+            transcript_artifact_id=body.transcript_artifact_id,
+            ocr_artifact_id=body.ocr_artifact_id,
+            provider_id=body.provider_id,
+            model_id=body.model_id,
+            execution=body.execution,
+        )
     except KeyError:
         raise HTTPException(status_code=404, detail="任务不存在。") from None
     except RunnerError as exc:
@@ -4318,6 +4572,7 @@ def task_detail(task_id: str, request: Request) -> dict[str, object]:
         raise HTTPException(status_code=404, detail="任务不存在。")
     asset = _asset_for_task(runner, task)
     with runner.database.transaction() as connection:
+        timing = main_workflow_timing(task, main_workflow_steps(connection, task))
         artifacts = connection.execute(
             "SELECT * FROM artifacts WHERE task_id = ? ORDER BY created_at, id",
             (task_id,),
@@ -4335,6 +4590,7 @@ def task_detail(task_id: str, request: Request) -> dict[str, object]:
         ).fetchall()
     access_mode = get_task_access_mode(runner.database, task_id)
     account_id, account_name = get_task_access_account(runner.database, task_id)
+    knowledge_card_options = get_knowledge_card_task_options(runner.database, task_id)
     task_payload = _task_payload(task)
     task_payload["platform_access"] = {
         "mode": access_mode,
@@ -4344,6 +4600,9 @@ def task_detail(task_id: str, request: Request) -> dict[str, object]:
     return {
         "task": task_payload,
         "asset": _asset_payload(asset, runner.config.archive_root),
+        "main_workflow_timing": asdict(timing),
+        "text_ai_execution": get_text_ai_execution(runner.database, task_id),
+        "knowledge_card_execution": knowledge_card_options["execution"],
         "transcription_config": _transcription_config_payload(runner, task_id),
         "artifacts": [
             _artifact_payload(row, runner.config.archive_root)
@@ -5144,6 +5403,7 @@ def create_video_notes(
 
     comments_markdown: str | None = None
     comments_artifact_id: str | None = None
+    comments_filename: str | None = None
     for row in comment_rows:
         metadata = _json_object(row["metadata_json"])
         if metadata.get("scope") != "comments":
@@ -5163,12 +5423,14 @@ def create_video_notes(
                 raise ValueError("comment note changed")
             comments_markdown = safe_comments_path.read_text(encoding="utf-8")
             comments_artifact_id = str(row["id"])
+            comments_filename = safe_comments_path.name
             break
         except (OSError, RuntimeError, ValueError, UnicodeError):
             raise HTTPException(status_code=409, detail="评论归档已变化或不可用；未生成视频资料。") from None
 
     archive_metadata: dict[str, object] | None = None
     comment_analysis_markdown: str | None = None
+    comment_analysis_filename: str | None = None
     supplemental_ids: list[str] = []
     for row in supplemental_rows:
         kind = str(row["kind"])
@@ -5194,6 +5456,7 @@ def create_video_notes(
                 archive_metadata = parsed
             else:
                 comment_analysis_markdown = content_text
+                comment_analysis_filename = safe_path.name
             supplemental_ids.append(str(row["id"]))
         except (OSError, RuntimeError, ValueError, UnicodeError):
             raise HTTPException(status_code=409, detail="元数据或评论摘要已变化或不可用；未生成视频资料。") from None
@@ -5225,6 +5488,11 @@ def create_video_notes(
         created_at=created_at,
         archive_metadata=archive_metadata,
         comment_analysis_markdown=comment_analysis_markdown,
+        related_files=[
+            ("语音转写人工校对稿", safe_transcript_path.name),
+            ("评论资料", comments_filename),
+            ("评论精选与摘要", comment_analysis_filename),
+        ],
     )
     folder = _assert_contained(safe_transcript_path.parent, archive_root, strict=True)
     target = folder / "视频资料.md"
@@ -5344,8 +5612,6 @@ def authorize_comment_analysis(
         task = runner.repository.get_task(task_id)
         if task is None:
             raise HTTPException(status_code=404, detail="任务不存在。")
-        if not _task_model_configuration_ready(runner, task_id):
-            raise HTTPException(status_code=409, detail="原任务所用模型配置或 API Key 当前不可用。")
         step = next((item for item in task.steps if item.id == step_id), None)
         if (step is None or step.kind is not StepKind.ANALYZE_COMMENTS
                 or step.status not in {"interrupted", "blocked"}
@@ -5381,14 +5647,33 @@ def authorize_comment_analysis(
         if state is None or _json_object(latest["metadata_json"]).get("collected_count") != state["collected_count"]:
             raise HTTPException(status_code=409, detail="评论资料尚未包含全部已保存评论，请先重试评论采集。")
         now = datetime.now(timezone.utc).isoformat()
-        settings = task_model_settings(runner.config, task_id)
-        provider_id = str(settings.get("model_provider"))
+        task_ai_options = get_text_ai_step_options(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value)
+        if task_ai_options["execution"] == KNOWLEDGE_CARD_DOUBAO_CLI:
+            cli_status = doubao_cli.get_doubao_cli_status()
+            if cli_status.get("status") != "ready":
+                raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+            if not reauthorize_cli_retry(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value):
+                raise HTTPException(status_code=409, detail="此任务未保存豆包 CLI 执行配置，请刷新后重试。")
+            provider_id = KNOWLEDGE_CARD_DOUBAO_CLI
+            try:
+                model_id = doubao_cli.resolve_model_id(
+                    runner.config.get_settings().get("doubao_cli_model_id"),
+                    doubao_cli.list_models(),
+                )
+            except doubao_cli.DoubaoCliError as exc:
+                raise HTTPException(status_code=409, detail=_local_doubao_error_detail(exc.code)) from None
+        else:
+            if not _task_model_configuration_ready(runner, task_id):
+                raise HTTPException(status_code=409, detail="原任务所用模型配置或 API Key 当前不可用。")
+            settings = task_model_settings(runner.config, task_id)
+            provider_id = str(settings.get("model_provider"))
+            model_id = str(settings.get("model_id"))
         with runner.database.transaction(write=True) as connection:
             connection.execute(
                 """INSERT INTO consents (id, task_id, step_kind, provider_id, model_id,
                        artifact_ids_json, authorized, authorized_at)
                    VALUES (?, ?, 'analyze_comments', ?, ?, ?, 1, ?)""",
-                (uuid.uuid4().hex, task_id, provider_id, str(settings.get("model_id")),
+                (uuid.uuid4().hex, task_id, provider_id, model_id,
                  json.dumps([body.artifact_id], separators=(",", ":")), now),
             )
         try:
@@ -5532,6 +5817,24 @@ def retry_step(
             step.kind is not StepKind.DOWNLOAD or task.source.platform != "youtube"
         ):
             raise HTTPException(status_code=422, detail="720p 降画质重试仅适用于 YouTube 下载步骤。")
+        text_ai_options = get_text_ai_step_options(runner.database, task_id, step.kind.value, step_id=step.id)
+        is_text_ai_step = step.kind.value in TEXT_AI_STEPS or step.kind is StepKind.ANALYZE_STRUCTURE
+        cli_retry_authorized = bool(body and (
+            body.text_ai_cli_authorized is True
+            or (step.kind is StepKind.KNOWLEDGE_CARDS and body.knowledge_card_cli_authorized is True)
+        ))
+        if is_text_ai_step and text_ai_options["execution"] == KNOWLEDGE_CARD_DOUBAO_CLI:
+            if not cli_retry_authorized:
+                raise HTTPException(
+                    status_code=422,
+                    detail="请确认本次会将对应材料重新发送给豆包 CLI。",
+                )
+            if not reauthorize_cli_retry(runner.database, task_id, step.kind.value, step_id=step.id):
+                raise HTTPException(status_code=409, detail="此任务未保存豆包 CLI 执行配置，请刷新后重试。")
+        elif body is not None and (
+            body.text_ai_cli_authorized is True or body.knowledge_card_cli_authorized is True
+        ):
+            raise HTTPException(status_code=422, detail="当前任务步骤未配置为豆包 CLI 执行。")
         transcription_consent: tuple[str, str] | None = None
         if step.kind is StepKind.TRANSCRIBE:
             if local_asr.get_task_options(runner.database, task_id) is None:
@@ -5992,6 +6295,26 @@ def get_douyin_repost_history(account_id: str, request: Request) -> dict[str, ob
 def get_douyin_collections(account_id: str, request: Request) -> dict[str, object]:
     try:
         return {"items": _video_publish_manager(request).get_douyin_collections(account_id)}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="视频发布账号不存在。") from None
+    except VideoPublishError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+
+
+@_router.post("/video-publish/accounts/{account_id}/wechat-collections", dependencies=[Depends(_same_origin)])
+def get_wechat_channels_collections(account_id: str, request: Request) -> dict[str, object]:
+    try:
+        return {"items": _video_publish_manager(request).get_wechat_channels_collections(account_id)}
+    except KeyError:
+        raise HTTPException(status_code=404, detail="视频发布账号不存在。") from None
+    except VideoPublishError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+
+
+@_router.post("/video-publish/accounts/{account_id}/wechat-location-search", dependencies=[Depends(_same_origin)])
+def search_wechat_channels_location(account_id: str, body: VideoPublishPoiSearchRequest, request: Request) -> dict[str, object]:
+    try:
+        return _video_publish_manager(request).search_wechat_channels_location(account_id, body.keyword)
     except KeyError:
         raise HTTPException(status_code=404, detail="视频发布账号不存在。") from None
     except VideoPublishError as exc:

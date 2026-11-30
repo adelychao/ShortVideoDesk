@@ -12,7 +12,10 @@ from ...runtime import current_runtime_identity
 from ..prompts import DEFAULT_KNOWLEDGE_CARD_PROMPT
 from ..runner import RunnerError, StepContext, StepResult, TaskCancelled
 from .artifact_store import register_bytes, registered_media
-from .model_call import authorized_model_call, configured_model_id
+from ..knowledge_card_options import DOUBAO_CLI, get_task_options
+from ..providers import doubao_cli
+from ..providers.doubao_cli import DoubaoCliError
+from .model_call import authorized_doubao_cli_call, authorized_model_call, configured_model_id, configured_text_ai
 from .text_analysis_common import (
     json_bytes,
     markdown_safe,
@@ -33,10 +36,16 @@ _NEXT_SECTION = re.compile(r"(?m)^#{1,6}\s+.+$")
 
 def create_knowledge_cards(context: StepContext, text_artifact_ids: list[str] | None = None) -> list[dict[str, object]]:
     """Summarize the latest transcript into one reviewable knowledge card."""
-    model_id = configured_model_id(context)
-    if context.app_config is None:
+    options = get_task_options(context.repository.database, context.task.id)
+    cli_status: dict[str, str | None] | None = None
+    if options["execution"] == DOUBAO_CLI:
+        cli_status = doubao_cli.get_doubao_cli_status()
+        _, model_id = configured_text_ai(context)
+    else:
+        model_id = configured_model_id(context)
+    if context.app_config is None and options["execution"] != DOUBAO_CLI:
         raise RunnerError("model_not_configured", "模型服务尚未配置。")
-    settings = context.app_config.get_settings()
+    settings = context.app_config.get_settings() if context.app_config is not None else {}
     configured_prompt = settings.get("knowledge_card_prompt")
     prompt_snapshot = (
         configured_prompt.strip()
@@ -60,22 +69,40 @@ def create_knowledge_cards(context: StepContext, text_artifact_ids: list[str] | 
     else:
         if context.cancel_event.is_set():
             raise TaskCancelled
-        consent_scope = _consent_scope(context, transcript.id)
-        response = authorized_model_call(
-            context,
-            model_id=model_id,
-            input_artifact_ids=[transcript.id],
-            consent_artifact_ids=consent_scope,
-            input_detail={
-                "source_artifact_id": transcript.id,
-                "source_sha256": source_sha256,
-                "prompt_sha256": prompt_sha256,
-                "schema_version": _CARD_SCHEMA_VERSION,
-            },
-            operation=lambda provider: provider.analyze_text(  # type: ignore[attr-defined]
-                request_prompt, transcript_text, model_id
-            ),
-        )
+        input_detail = {
+            "source_artifact_id": transcript.id,
+            "source_sha256": source_sha256,
+            "prompt_sha256": prompt_sha256,
+            "schema_version": _CARD_SCHEMA_VERSION,
+        }
+        if options["execution"] == DOUBAO_CLI:
+            assert cli_status is not None
+            response = authorized_doubao_cli_call(
+                context,
+                model_id=model_id,
+                input_artifact_ids=[transcript.id],
+                input_detail=input_detail,
+                operation=lambda: _run_doubao_cli(
+                    cli_status,
+                    request_prompt,
+                    transcript_text,
+                    model_id,
+                    context.cancel_event,
+                    context.skip_event,
+                ),
+            )
+        else:
+            consent_scope = _consent_scope(context, transcript.id)
+            response = authorized_model_call(
+                context,
+                model_id=model_id,
+                input_artifact_ids=[transcript.id],
+                consent_artifact_ids=consent_scope,
+                input_detail=input_detail,
+                operation=lambda provider: provider.analyze_text(  # type: ignore[attr-defined]
+                    request_prompt, transcript_text, model_id
+                ),
+            )
         raw = str(response.text)  # type: ignore[attr-defined]
         try:
             card_output = _parse_card_response(raw)
@@ -100,16 +127,17 @@ def create_knowledge_cards(context: StepContext, text_artifact_ids: list[str] | 
         "source_sha256": source_sha256,
         "prompt_sha256": prompt_sha256,
         "schema_version": _CARD_SCHEMA_VERSION,
+        "model_id": model_id,
     }
     context.progress(context.step.id, 100, "已根据整篇口播稿生成一张知识卡")
     return [card]
 
 
 def create_cards_step(context: StepContext) -> StepResult:
-    model_id = configured_model_id(context)
     cards = create_knowledge_cards(context)
     source_info = _source_info(context, str(cards[0]["source_artifact_ids"][0]))
     card = cards[0]
+    model_id = str(card["model_id"])
     lines = [
         f"# {markdown_safe(str(card['title']))}",
         "",
@@ -171,6 +199,30 @@ def create_cards_step(context: StepContext) -> StepResult:
         },
     )
     return StepResult("completed", [artifact.id, summary.id], {"result": {"card_count": 1, "review_status": "pending"}})
+
+
+def _run_doubao_cli(
+    status: dict[str, str | None],
+    prompt: str,
+    transcript: str,
+    model_id: str,
+    cancel_event,
+    skip_event,
+):
+    status_code = status.get("status")
+    if status_code == "not_installed":
+        raise DoubaoCliError("doubao_cli_not_installed")
+    if status_code == "unsupported":
+        raise DoubaoCliError("doubao_cli_unsupported")
+    if status_code == "not_logged_in":
+        raise DoubaoCliError("doubao_not_logged_in")
+    return doubao_cli.analyze_text(
+        prompt,
+        transcript,
+        model_id,
+        cancel_event,
+        skip_event,
+    )
 
 
 def _spoken_script(kind: str, text: str) -> str:

@@ -11,6 +11,36 @@ export type StepKind =
   | 'index'
   | 'write_obsidian'
 
+export type KnowledgeCardExecution = 'cloud_api' | 'doubao_cli'
+
+export interface LocalDoubaoStatus {
+  status: 'ready' | 'not_installed' | 'unsupported' | 'not_logged_in' | 'login_unknown'
+  version: string | null
+  message: string
+}
+
+export interface LocalDoubaoLoginState {
+  status: 'idle' | 'starting' | 'awaiting_scan' | 'ready' | 'failed' | 'cancelled' | 'timed_out'
+  version: string | null
+  message: string
+  qr_available: boolean
+}
+
+export interface LocalDoubaoModel {
+  id: string
+  name: string
+  is_default: boolean
+  efforts: string[]
+}
+
+export interface LocalDoubaoModelsResponse {
+  items: LocalDoubaoModel[]
+  selected_model_id: string | null
+  cli_default_model_id: string | null
+  saved_model_id: string | null
+  selection_valid: boolean
+}
+
 export type TaskStatus =
   | 'queued'
   | 'running'
@@ -54,6 +84,10 @@ export interface CreateTaskRequest {
   platformAccessMode?: 'anonymous' | 'account'
   platformAccountId?: string
   modelProfileId?: string
+  textAiExecution?: KnowledgeCardExecution
+  textAiCliAuthorized?: boolean
+  knowledgeCardExecution?: KnowledgeCardExecution
+  knowledgeCardCliAuthorized?: boolean
 }
 
 export interface CommentAnalysisOptions {
@@ -154,6 +188,7 @@ export interface AppSettings {
   obsidian_output_directories: ObsidianOutputDirectory[]
   model_provider: string | null
   model_id: string | null
+  doubao_cli_model_id: string | null
   asr_model_id: string | null
   model_base_url: string | null
   vector_search_enabled: boolean
@@ -627,6 +662,9 @@ export interface VideoPublishDraftForm {
   xhs_poi_queries: Record<string, string>
   repost_selections: Record<string, { id: string; title: string } | null>
   collection_selections?: Record<string, string>
+  wechat_collection_selections?: Record<string, string>
+  wechat_poi_selections?: Record<string, VideoPublishWechatPoi | null>
+  wechat_poi_queries?: Record<string, string>
   cover_preferences: { kuaishou: string; xiaohongshu: string }
 }
 
@@ -721,6 +759,12 @@ export interface VideoPublishXhsPoi {
   address: string
 }
 
+export interface VideoPublishWechatPoi {
+  id: string
+  name: string
+  address: string
+}
+
 export interface VideoPublishDouyinTopic {
   id: string
   name: string
@@ -775,6 +819,11 @@ export interface VideoPublishTarget {
     collection_name?: string
     short_title?: string
     save_as_draft?: boolean
+    declare_original?: boolean
+    content_label?: '无需标注' | '含AI生成内容' | '内容为虚构剧情，仅供娱乐' | '个人观点，仅供参考' | '内容包含营销广告' | '内容为自行拍摄' | '内容为转载'
+    wechat_location?: string
+    wechat_location_id?: string
+    wechat_location_address?: string
     cover_filename?: string
     cover_4_3_filename?: string
     cover_16_9_filename?: string
@@ -1007,13 +1056,44 @@ export interface CommentInsights {
   classification_offset?: number
   classification_limit?: number
   classification_category?: string
-  coverage?: { mode: string; original_count: number; unique_text_count: number; candidate_text_count: number; analyzed_original_count: number; attempted_original_count: number; not_selected_original_count: number; unanalysed_original_count: number; completed_batches: number; total_batches: number; input_tokens: number; output_tokens: number; estimated_cost_cny: string; unknown_cost: boolean; budget_cny: number; token_budget: number; stop_reason: string | null; running?: boolean }
+  coverage?: {
+    mode: string
+    original_count: number
+    unique_text_count: number
+    candidate_text_count: number
+    candidate_original_count?: number
+    analyzed_original_count: number
+    attempted_original_count: number
+    not_selected_original_count: number
+    empty_text_original_count?: number
+    excluded_by_candidate_limit_original_count?: number
+    unanalysed_original_count: number
+    unanalysed_candidate_original_count?: number
+    completed_batches: number
+    total_batches: number
+    incomplete_batch_count?: number
+    input_tokens: number
+    output_tokens: number
+    estimated_cost_cny: string
+    unknown_cost: boolean
+    usage_available?: boolean
+    budget_cny: number
+    token_budget: number
+    stop_reason: string | null
+    running?: boolean
+  }
   source_artifact_ids: string[]
 }
 
 export interface TaskDetail {
   task: TaskRecord
   asset: AssetRecord
+  main_workflow_timing?: {
+    running_since: string | null
+    elapsed_seconds: number | null
+  }
+  text_ai_execution: KnowledgeCardExecution
+  knowledge_card_execution: KnowledgeCardExecution
   transcription_config: TaskTranscriptionConfig
   artifacts: TaskArtifact[]
   consents: TaskConsentRecord[]

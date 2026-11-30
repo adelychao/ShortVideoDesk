@@ -29,7 +29,7 @@ import { videoAccountName } from '../videoAccountName'
 import LocalMediaUpload from '../components/LocalMediaUpload.vue'
 import VideoCoverCropEditor from '../components/VideoCoverCropEditor.vue'
 import DouyinPublishMetadataFields from '../components/DouyinPublishMetadataFields.vue'
-import type { DouyinCreatorTag, DouyinCreatorTagCategory, DouyinMetadataDraft, UploadReceipt, VideoPublishAccount, VideoPublishBatch, VideoPublishCoverUpload, VideoPublishDraftForm, VideoPublishMedia, VideoPublishPlatform, VideoPublishPoi, VideoPublishSauStatus, VideoPublishTarget, VideoPublishXhsPoi } from '../api/types'
+import type { DouyinCreatorTag, DouyinCreatorTagCategory, DouyinMetadataDraft, UploadReceipt, VideoPublishAccount, VideoPublishBatch, VideoPublishCoverUpload, VideoPublishDraftForm, VideoPublishMedia, VideoPublishPlatform, VideoPublishPoi, VideoPublishSauStatus, VideoPublishTarget, VideoPublishWechatPoi, VideoPublishXhsPoi } from '../api/types'
 
 type PlatformOverride = {
   enabled: boolean
@@ -39,6 +39,8 @@ type PlatformOverride = {
   shortTitle: string
   collectionName: string
   saveAsDraft: boolean
+  declareOriginal: boolean
+  contentLabel: '无需标注' | '含AI生成内容' | '内容为虚构剧情，仅供娱乐' | '个人观点，仅供参考' | '内容包含营销广告' | '内容为自行拍摄' | '内容为转载'
   tid: string
   bilibiliStatement: string
   bilibiliSource: string
@@ -106,6 +108,22 @@ const douyinCollectionSelections = reactive<Record<string, string>>({})
 const douyinCollectionBusy = reactive<Record<string, boolean>>({})
 const douyinCollectionErrors = reactive<Record<string, string>>({})
 const douyinCollectionLoaded = reactive<Record<string, boolean>>({})
+const wechatCollections = reactive<Record<string, string[]>>({})
+const wechatCollectionSelections = reactive<Record<string, string>>({})
+const wechatCollectionBusy = reactive<Record<string, boolean>>({})
+const wechatCollectionErrors = reactive<Record<string, string>>({})
+const wechatCollectionLoaded = reactive<Record<string, boolean>>({})
+const wechatPoiQueries = reactive<Record<string, string>>({})
+const wechatPoiResults = reactive<Record<string, VideoPublishWechatPoi[]>>({})
+const wechatPoiSelections = reactive<Record<string, VideoPublishWechatPoi | null>>({})
+const wechatPoiBusy = reactive<Record<string, boolean>>({})
+const wechatPoiErrors = reactive<Record<string, string>>({})
+const wechatPoiSearched = reactive<Record<string, boolean>>({})
+const wechatPoiOpen = reactive<Record<string, boolean>>({})
+const wechatLocationTriggerRefs = reactive<Record<string, HTMLElement | null>>({})
+const wechatLocationPopoverWidths = reactive<Record<string, number>>({})
+const wechatPoiVersions: Record<string, number> = {}
+const wechatPoiTimers = new Map<string, number>()
 const poiQueries = reactive<Record<string, string>>({})
 const poiResults = reactive<Record<string, VideoPublishPoi[]>>({})
 const poiSelections = reactive<Record<string, VideoPublishPoi | null>>({})
@@ -306,6 +324,16 @@ watch(() => selectedAccounts.value.some(account => account.platform_id === 'douy
 watch(() => selectedAccounts.value.filter(account => account.platform_id === 'douyin').map(account => account.id), accountIds => {
   for (const accountId of accountIds) {
     if (!douyinCollectionLoaded[accountId] && !douyinCollectionBusy[accountId]) void loadDouyinCollections(accountId)
+  }
+})
+watch(() => selectedAccounts.value.filter(account => account.platform_id === 'wechat_channels').map(account => account.id), accountIds => {
+  for (const accountId of accountIds) {
+    if (!wechatCollectionLoaded[accountId] && !wechatCollectionBusy[accountId]) void loadWechatCollections(accountId)
+    const selectedPoi = wechatPoiSelections[accountId]
+    if (selectedPoi && !wechatPoiSearched[accountId] && !wechatPoiBusy[accountId]) {
+      wechatPoiQueries[accountId] = selectedPoi.name
+      void searchWechatLocation(accounts.value.find(account => account.id === accountId)!, true)
+    }
   }
 })
 watch(() => overrideFor('bilibili').tid, value => {
@@ -549,6 +577,8 @@ function overrideFor(platformId: string): PlatformOverride {
       shortTitle: '',
       collectionName: '',
       saveAsDraft: false,
+      declareOriginal: false,
+      contentLabel: '含AI生成内容',
       tid: '',
       bilibiliStatement: '',
       bilibiliSource: '',
@@ -1128,7 +1158,9 @@ function clearDraftFormState(): void {
   for (const key of Object.keys(xhsPoiQueries)) delete xhsPoiQueries[key]
   for (const key of Object.keys(repostHistories)) delete repostHistories[key]
   for (const key of Object.keys(repostSelectedIds)) delete repostSelectedIds[key]
-  for (const record of [douyinCollections, douyinCollectionSelections, douyinCollectionBusy, douyinCollectionErrors, douyinCollectionLoaded]) {
+  for (const timer of wechatPoiTimers.values()) window.clearTimeout(timer)
+  wechatPoiTimers.clear()
+  for (const record of [douyinCollections, douyinCollectionSelections, douyinCollectionBusy, douyinCollectionErrors, douyinCollectionLoaded, wechatCollections, wechatCollectionSelections, wechatCollectionBusy, wechatCollectionErrors, wechatCollectionLoaded, wechatPoiQueries, wechatPoiResults, wechatPoiSelections, wechatPoiBusy, wechatPoiErrors, wechatPoiSearched, wechatPoiOpen]) {
     for (const key of Object.keys(record)) delete record[key]
   }
   kuaishouCoverRatio.value = 'original'
@@ -1169,7 +1201,9 @@ async function initializeDraftForm(draftId: string): Promise<void> {
     if (!platforms.value.some((platform) => platform.id === platformId) || !savedOverride || typeof savedOverride !== 'object') continue
     Object.assign(overrideFor(platformId), savedOverride)
   }
-  for (const record of [poiSelections, poiQueries, poiCityCodes, douyinMetadata, xhsPoiSelections, xhsPoiQueries, repostHistories, repostSelectedIds, douyinCollections, douyinCollectionSelections, douyinCollectionBusy, douyinCollectionErrors, douyinCollectionLoaded]) {
+  for (const timer of wechatPoiTimers.values()) window.clearTimeout(timer)
+  wechatPoiTimers.clear()
+  for (const record of [poiSelections, poiQueries, poiCityCodes, douyinMetadata, xhsPoiSelections, xhsPoiQueries, repostHistories, repostSelectedIds, douyinCollections, douyinCollectionSelections, douyinCollectionBusy, douyinCollectionErrors, douyinCollectionLoaded, wechatCollections, wechatCollectionSelections, wechatCollectionBusy, wechatCollectionErrors, wechatCollectionLoaded, wechatPoiQueries, wechatPoiResults, wechatPoiSelections, wechatPoiBusy, wechatPoiErrors, wechatPoiSearched, wechatPoiOpen]) {
     for (const key of Object.keys(record)) delete record[key]
   }
   Object.assign(poiSelections, form.poi_selections || {})
@@ -1185,6 +1219,9 @@ async function initializeDraftForm(draftId: string): Promise<void> {
   Object.assign(xhsPoiSelections, form.xhs_poi_selections || {})
   Object.assign(xhsPoiQueries, form.xhs_poi_queries || {})
   Object.assign(douyinCollectionSelections, form.collection_selections || {})
+  Object.assign(wechatCollectionSelections, form.wechat_collection_selections || {})
+  Object.assign(wechatPoiQueries, form.wechat_poi_queries || {})
+  Object.assign(wechatPoiSelections, form.wechat_poi_selections || {})
   for (const [accountId, work] of Object.entries(form.repost_selections || {})) {
     if (!work?.id || !work.title) continue
     repostHistories[accountId] = [{ id: work.id, title: work.title }]
@@ -1385,6 +1422,17 @@ function initializeEditForm(batch: VideoPublishBatch, target: VideoPublishTarget
     override.shortTitle = options.short_title || ''
     override.saveAsDraft = Boolean(options.save_as_draft)
     override.collectionName = options.collection_name || ''
+    wechatCollectionSelections[accountId] = options.collection_name || ''
+    override.declareOriginal = Boolean(options.declare_original)
+    override.contentLabel = options.content_label || '含AI生成内容'
+    if (options.wechat_location && options.wechat_location_id) {
+      const poi = { id: options.wechat_location_id, name: options.wechat_location, address: options.wechat_location_address || '' }
+      wechatPoiSelections[accountId] = poi
+      wechatPoiQueries[accountId] = poi.name
+    } else {
+      wechatPoiSelections[accountId] = null
+      wechatPoiQueries[accountId] = ''
+    }
   } else if (platformId === 'bilibili') {
     override.tid = String(options.bilibili_category ?? options.tid ?? '')
     override.bilibiliStatement = options.bilibili_statement === undefined ? '' : String(options.bilibili_statement)
@@ -1720,10 +1768,16 @@ function validateDraft(): string | null {
   if (selectedAccounts.value.length > 20) return '一次最多选择 20 个发布账号。'
   const unverifiedDouyinCollection = selectedAccounts.value.find(account => account.platform_id === 'douyin' && douyinCollectionSelections[account.id] && (!douyinCollectionLoaded[account.id] || !douyinCollections[account.id]?.includes(douyinCollectionSelections[account.id])))
   if (unverifiedDouyinCollection) return `请重新读取抖音账号「${videoAccountName(unverifiedDouyinCollection)}」的合集列表，并选择当前仍有效的合集。`
+  const unverifiedWechatCollection = selectedAccounts.value.find(account => account.platform_id === 'wechat_channels' && wechatCollectionSelections[account.id] && (!wechatCollectionLoaded[account.id] || !wechatCollections[account.id]?.includes(wechatCollectionSelections[account.id])))
+  if (unverifiedWechatCollection) return `请重新读取视频号账号「${videoAccountName(unverifiedWechatCollection)}」的合集列表，并选择当前仍有效的合集。`
   if (selectedPlatforms.value.includes('baijiahao') && !baijiahaoDeclarations.includes(overrideFor('baijiahao').declaration)) return '请为百家号选择符合实际的创作声明。'
   if (scheduleMode.value === 'scheduled' && !scheduleAt.value) return '请选择通用计划发布时间。'
   const locationMissing = selectedAccounts.value.find(account => account.platform_id === 'douyin' && (poiQueries[account.id] || '').trim() && !poiSelections[account.id])
   if (locationMissing) return `请为抖音账号「${videoAccountName(locationMissing)}」选择搜索结果，或清空地点输入。`
+  const wechatLocationMissing = selectedAccounts.value.find(account => account.platform_id === 'wechat_channels' && (wechatPoiQueries[account.id] || '').trim() && !wechatPoiSelections[account.id])
+  if (wechatLocationMissing) return `请为视频号账号「${videoAccountName(wechatLocationMissing)}」选择位置搜索结果，或清空关键词。`
+  const unverifiedWechatLocation = selectedAccounts.value.find(account => account.platform_id === 'wechat_channels' && wechatPoiSelections[account.id] && (!wechatPoiSearched[account.id] || !wechatPoiResults[account.id]?.some(item => item.id === wechatPoiSelections[account.id]?.id && item.name === wechatPoiSelections[account.id]?.name && item.address === wechatPoiSelections[account.id]?.address)))
+  if (unverifiedWechatLocation) return `请重新搜索视频号账号「${videoAccountName(unverifiedWechatLocation)}」的位置并选择当前结果。`
   if (selectedPlatforms.value.includes('douyin') && overrideFor('douyin').declaration === '内容为转载信息') {
     if (!overrideFor('douyin').repostSource) return '抖音转载声明请选择取材站内或取材站外。'
     if (overrideFor('douyin').repostSource === 'inside') {
@@ -1858,6 +1912,107 @@ async function loadDouyinCollections(accountId: string): Promise<void> {
   } finally {
     douyinCollectionBusy[accountId] = false
   }
+}
+
+async function loadWechatCollections(accountId: string): Promise<void> {
+  if (wechatCollectionBusy[accountId]) return
+  wechatCollectionBusy[accountId] = true
+  wechatCollectionErrors[accountId] = ''
+  try {
+    const result = await api.getWechatChannelsCollections(accountId)
+    wechatCollections[accountId] = result.items
+    wechatCollectionLoaded[accountId] = true
+    const requested = wechatCollectionSelections[accountId] || overrideFor('wechat_channels').collectionName.trim()
+    wechatCollectionSelections[accountId] = requested && result.items.includes(requested) ? requested : ''
+  } catch (cause) {
+    wechatCollectionErrors[accountId] = safeError(cause)
+  } finally {
+    wechatCollectionBusy[accountId] = false
+  }
+}
+
+function clearWechatLocationQuery(accountId: string): void {
+  wechatPoiVersions[accountId] = (wechatPoiVersions[accountId] || 0) + 1
+  const timer = wechatPoiTimers.get(accountId)
+  if (timer !== undefined) window.clearTimeout(timer)
+  wechatPoiTimers.delete(accountId)
+  wechatPoiBusy[accountId] = false
+  wechatPoiSelections[accountId] = null
+  wechatPoiResults[accountId] = []
+  wechatPoiErrors[accountId] = ''
+  wechatPoiSearched[accountId] = false
+}
+
+function setWechatLocationTriggerRef(accountId: string, element: unknown): void {
+  if (element instanceof HTMLElement) {
+    wechatLocationTriggerRefs[accountId] = element
+    wechatLocationPopoverWidths[accountId] = Math.round(element.getBoundingClientRect().width) || 520
+  } else {
+    delete wechatLocationTriggerRefs[accountId]
+  }
+}
+
+function openWechatLocationPicker(account: VideoPublishAccount): void {
+  const accountId = account.id
+  wechatPoiOpen[accountId] = true
+  const keyword = (wechatPoiQueries[accountId] || '').trim()
+  void searchWechatLocation(account, true, keyword)
+}
+
+function updateWechatLocationQuery(account: VideoPublishAccount, value: string): void {
+  const accountId = account.id
+  wechatPoiQueries[accountId] = value
+  clearWechatLocationQuery(accountId)
+  const timer = window.setTimeout(() => {
+    wechatPoiTimers.delete(accountId)
+    void searchWechatLocation(account, false, value)
+  }, 500)
+  wechatPoiTimers.set(accountId, timer)
+}
+
+async function searchWechatLocation(account: VideoPublishAccount, preserveSelection = false, keywordOverride?: string): Promise<void> {
+  const accountId = account.id
+  const keyword = (keywordOverride ?? wechatPoiQueries[accountId] ?? '').trim()
+  if (wechatPoiBusy[accountId]) return
+  const version = (wechatPoiVersions[accountId] || 0) + 1
+  wechatPoiVersions[accountId] = version
+  if (!preserveSelection) wechatPoiSelections[accountId] = null
+  wechatPoiBusy[accountId] = true
+  wechatPoiErrors[accountId] = ''
+  wechatPoiSearched[accountId] = false
+  try {
+    const result = await api.searchWechatChannelsLocation(accountId, keyword)
+    if (version !== wechatPoiVersions[accountId]) return
+    wechatPoiResults[accountId] = result.items
+    wechatPoiSearched[accountId] = true
+    const selected = wechatPoiSelections[accountId]
+    if (preserveSelection && selected && !result.items.some(item => item.id === selected.id && item.name === selected.name && item.address === selected.address)) {
+      wechatPoiSelections[accountId] = null
+    }
+  } catch (cause) {
+    if (version === wechatPoiVersions[accountId]) wechatPoiErrors[accountId] = safeError(cause)
+  } finally {
+    if (version === wechatPoiVersions[accountId]) wechatPoiBusy[accountId] = false
+  }
+}
+
+function chooseWechatLocation(accountId: string, poi: VideoPublishWechatPoi): void {
+  const timer = wechatPoiTimers.get(accountId)
+  if (timer !== undefined) window.clearTimeout(timer)
+  wechatPoiTimers.delete(accountId)
+  wechatPoiVersions[accountId] = (wechatPoiVersions[accountId] || 0) + 1
+  wechatPoiBusy[accountId] = false
+  wechatPoiSelections[accountId] = poi
+  wechatPoiQueries[accountId] = poi.name
+  wechatPoiErrors[accountId] = ''
+  wechatPoiOpen[accountId] = false
+}
+
+function chooseNoWechatLocation(accountId: string): void {
+  clearWechatLocationQuery(accountId)
+  wechatPoiQueries[accountId] = ''
+  wechatPoiSearched[accountId] = true
+  wechatPoiOpen[accountId] = false
 }
 
 function queuePoiSearch(account: VideoPublishAccount): void {
@@ -2004,6 +2159,11 @@ function optionsFor(platformId: string, accountId: string): {
   cover_16_9_upload_id?: string
   cover_ratio?: 'original' | 'landscape' | 'portrait' | 'square' | 'tall'
   collection_name?: string
+  declare_original?: boolean
+  content_label?: PlatformOverride['contentLabel']
+  wechat_location?: string
+  wechat_location_id?: string
+  wechat_location_address?: string
   short_title?: string
   save_as_draft?: boolean
   schedule_at_override?: string | null
@@ -2052,6 +2212,11 @@ function optionsFor(platformId: string, accountId: string): {
     cover_16_9_upload_id?: string
     cover_ratio?: 'original' | 'landscape' | 'portrait' | 'square' | 'tall'
     collection_name?: string
+    declare_original?: boolean
+    content_label?: PlatformOverride['contentLabel']
+    wechat_location?: string
+    wechat_location_id?: string
+    wechat_location_address?: string
     short_title?: string
     save_as_draft?: boolean
     schedule_at_override?: string | null
@@ -2079,14 +2244,25 @@ function optionsFor(platformId: string, accountId: string): {
     options.bilibili_private = override.bilibiliPrivate
     if (override.bilibiliDynamic.trim()) options.bilibili_dynamic = override.bilibiliDynamic.trim()
   }
-  if (platformId === 'kuaishou' || platformId === 'wechat_channels') {
+  if (platformId === 'kuaishou') {
     if (override.collectionName.trim()) options.collection_name = override.collectionName.trim()
   }
   if (platformId === 'douyin' && douyinCollectionSelections[accountId]) {
     options.collection_name = douyinCollectionSelections[accountId]
   }
-  if (platformId === 'wechat_channels' && override.shortTitle.trim()) options.short_title = override.shortTitle.trim()
-  if (platformId === 'wechat_channels' && override.saveAsDraft) options.save_as_draft = true
+  if (platformId === 'wechat_channels') {
+    if (wechatCollectionSelections[accountId]) options.collection_name = wechatCollectionSelections[accountId]
+    if (override.shortTitle.trim()) options.short_title = override.shortTitle.trim()
+    if (override.saveAsDraft) options.save_as_draft = true
+    if (override.declareOriginal) options.declare_original = true
+    options.content_label = override.contentLabel
+    const poi = wechatPoiSelections[accountId]
+    if (poi) {
+      options.wechat_location = poi.name
+      options.wechat_location_id = poi.id
+      options.wechat_location_address = poi.address
+    }
+  }
   if (platformId === 'baijiahao') options.baijiahao_declaration = override.declaration
   if (platformId === 'xiaohongshu') {
     if (override.xhsOriginal) options.xhs_original = true
@@ -2192,6 +2368,9 @@ function buildVideoPublishDraftForm(): VideoPublishDraftForm {
     xhs_poi_queries: xhsPoiQueries,
     repost_selections: repostSelections,
     collection_selections: { ...douyinCollectionSelections },
+    wechat_collection_selections: { ...wechatCollectionSelections },
+    wechat_poi_selections: { ...wechatPoiSelections },
+    wechat_poi_queries: { ...wechatPoiQueries },
     cover_preferences: {
       kuaishou: kuaishouCoverRatio.value,
       xiaohongshu: xiaohongshuCoverRatio.value,
@@ -2365,6 +2544,7 @@ onBeforeUnmount(() => {
   if (scheduleClockTimer !== undefined) window.clearInterval(scheduleClockTimer)
   if (douyinTopicTimer !== undefined) window.clearTimeout(douyinTopicTimer)
   for (const timer of poiTimers.values()) window.clearTimeout(timer)
+  for (const timer of wechatPoiTimers.values()) window.clearTimeout(timer)
   for (const timer of xhsPoiTimers.values()) window.clearTimeout(timer)
   for (const timer of justConnectedTimers.values()) window.clearTimeout(timer)
   justConnectedTimers.clear()
@@ -2749,13 +2929,71 @@ onBeforeUnmount(() => {
             <template v-if="activePlatform.id === 'wechat_channels'">
               <label class="video-form-field">
                 <span>视频号短标题</span>
-                <ElInput v-model="overrideFor(activePlatform.id).shortTitle" class="input" maxlength="15" placeholder="留空时根据通用标题自动整理" />
+                <div class="video-counted-input"><ElInput v-model="overrideFor(activePlatform.id).shortTitle" class="input" maxlength="15" placeholder="留空时根据通用标题自动整理" /><small>{{ overrideFor(activePlatform.id).shortTitle.length }} / 15</small></div>
                 <small>发布器会按视频号要求整理到 7–15 个字符。</small>
+              </label>
+              <div class="video-form-field">
+                <span>位置</span>
+                <div v-for="account in selectedAccounts.filter(item => item.platform_id === 'wechat_channels')" :key="account.id" class="video-poi-account wechat-location-account">
+                  <small v-if="selectedAccounts.filter(item => item.platform_id === 'wechat_channels').length > 1" class="douyin-account-name">{{ videoAccountName(account) }}</small>
+                  <ElPopover v-model:visible="wechatPoiOpen[account.id]" trigger="click" placement="bottom-start" :fallback-placements="['top-start', 'bottom-end', 'top-end']" :width="wechatLocationPopoverWidths[account.id] || 520" :show-arrow="false" popper-class="wechat-location-popper" :popper-style="{ padding: '0' }" @show="openWechatLocationPicker(account)">
+                    <template #reference>
+                      <button :ref="element => setWechatLocationTriggerRef(account.id, element)" class="wechat-location-trigger" type="button" :aria-label="`${videoAccountName(account)} 的视频号位置`" aria-haspopup="listbox" :aria-expanded="Boolean(wechatPoiOpen[account.id])">
+                        <svg class="wechat-location-mark" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 22s7-7.1 7-13a7 7 0 1 0-14 0c0 5.9 7 13 7 13Zm0-9.3a3.7 3.7 0 1 1 0-7.4 3.7 3.7 0 0 1 0 7.4Z" /></svg>
+                        <span v-if="wechatPoiSelections[account.id]" class="wechat-location-current"><strong>{{ wechatPoiSelections[account.id]?.name }}</strong><small v-if="wechatPoiSelections[account.id]?.address">{{ wechatPoiSelections[account.id]?.address }}</small></span>
+                        <span class="wechat-location-caret" aria-hidden="true"></span>
+                      </button>
+                    </template>
+                    <div class="wechat-location-dropdown" role="listbox" :aria-label="`${videoAccountName(account)} 的位置候选项`">
+                      <div class="wechat-location-search">
+                        <ElInput :model-value="wechatPoiQueries[account.id] || ''" class="input" maxlength="100" :aria-label="`${videoAccountName(account)} 搜索附近位置`" placeholder="搜索附近位置" clearable @update:model-value="updateWechatLocationQuery(account, String($event))" @keydown.esc="wechatPoiOpen[account.id] = false">
+                          <template #suffix><svg class="wechat-location-search-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.8" cy="10.8" r="6.6" /><path d="m16 16 5 5" /></svg></template>
+                        </ElInput>
+                      </div>
+                      <div class="wechat-location-options">
+                        <button class="wechat-location-none" type="button" role="option" @mousedown.prevent @click="chooseNoWechatLocation(account.id)">不显示位置</button>
+                        <small v-if="wechatPoiBusy[account.id]" class="wechat-location-status" role="status">正在搜索附近位置…</small>
+                        <small v-if="wechatPoiErrors[account.id]" class="wechat-location-status video-poi-error" role="alert">{{ wechatPoiErrors[account.id] }} <button class="wechat-location-retry" type="button" :disabled="wechatPoiBusy[account.id]" @mousedown.prevent @click="searchWechatLocation(account, false, wechatPoiQueries[account.id] || '')">重试</button></small>
+                        <button v-for="poi in wechatPoiResults[account.id] || []" :key="poi.id" class="wechat-location-option" type="button" role="option" @mousedown.prevent @click="chooseWechatLocation(account.id, poi)"><strong>{{ poi.name }}</strong><small v-if="poi.address">{{ poi.address }}</small></button>
+                        <small v-if="wechatPoiSearched[account.id] && !wechatPoiBusy[account.id] && !wechatPoiErrors[account.id] && !wechatPoiResults[account.id]?.length" class="wechat-location-status">{{ (wechatPoiQueries[account.id] || '').trim() ? '未找到匹配位置，请换个关键词试试。' : '暂无附近位置，请输入地址搜索。' }}</small>
+                      </div>
+                    </div>
+                  </ElPopover>
+                </div>
+                <small>输入地点或地址后会自动模糊搜索；候选位置按所选视频号账号查询。</small>
+              </div>
+              <div class="video-form-field">
+                <span>添加到合集</span>
+                <div v-for="account in selectedAccounts.filter(item => item.platform_id === 'wechat_channels')" :key="account.id" class="video-poi-account">
+                  <small v-if="selectedAccounts.filter(item => item.platform_id === 'wechat_channels').length > 1" class="douyin-account-name">{{ videoAccountName(account) }}</small>
+                  <ElSelect v-model="wechatCollectionSelections[account.id]" class="input douyin-input" filterable clearable :aria-label="`${videoAccountName(account)} 的视频号合集`" :disabled="wechatCollectionBusy[account.id] || !wechatCollectionLoaded[account.id] || !!wechatCollectionErrors[account.id]" :placeholder="wechatCollectionBusy[account.id] ? '正在读取视频号合集…' : '请选择合集或留空'">
+                    <ElOption value="" label="不添加合集" />
+                    <ElOption v-for="collection in wechatCollections[account.id] || []" :key="collection" :value="collection" :label="collection" />
+                  </ElSelect>
+                  <small v-if="wechatCollectionBusy[account.id]" class="douyin-hint" role="status">正在从该视频号账号读取合集…</small>
+                  <small v-else-if="wechatCollectionErrors[account.id]" class="video-poi-error" role="alert">{{ wechatCollectionErrors[account.id] }} <ElButton text class="text-button" native-type="button" @click="loadWechatCollections(account.id)">重试</ElButton></small>
+                  <small v-else-if="wechatCollectionLoaded[account.id] && !wechatCollections[account.id]?.length" class="douyin-hint">该账号暂无可选合集。</small>
+                </div>
+                <small>合集列表按账号读取；留空时不添加合集。</small>
+              </div>
+              <ElCheckbox v-model="overrideFor(activePlatform.id).declareOriginal" class="video-override-checkbox">声明原创</ElCheckbox>
+              <small v-if="overrideFor(activePlatform.id).declareOriginal" class="video-platform-inherit-note">仅当视频由你原创且符合视频号原创声明条件时勾选；发布时仍需确认视频号展示的原创权益说明。</small>
+              <label class="video-form-field">
+                <span>视频标注</span>
+                <ElSelect v-model="overrideFor(activePlatform.id).contentLabel" class="input">
+                  <ElOption value="无需标注" label="无需标注" />
+                  <ElOption value="含AI生成内容" label="含AI生成内容" />
+                  <ElOption value="内容为虚构剧情，仅供娱乐" label="内容为虚构剧情，仅供娱乐" />
+                  <ElOption value="个人观点，仅供参考" label="个人观点，仅供参考" />
+                  <ElOption value="内容包含营销广告" label="内容包含营销广告" />
+                  <ElOption value="内容为自行拍摄" label="内容为自行拍摄" />
+                  <ElOption value="内容为转载" label="内容为转载" />
+                </ElSelect>
               </label>
               <ElCheckbox v-model="overrideFor(activePlatform.id).saveAsDraft" class="video-override-checkbox">保存为草稿</ElCheckbox>
               <p v-if="overrideFor(activePlatform.id).saveAsDraft" class="video-platform-inherit-note">该账号的作品将保存至视频号草稿箱，不会立即发布；草稿模式不能与定时发布同时使用。</p>
             </template>
-            <label v-if="['kuaishou', 'wechat_channels'].includes(activePlatform.id)" class="video-form-field">
+            <label v-if="activePlatform.id === 'kuaishou'" class="video-form-field">
               <span>添加到合集</span>
               <ElInput v-model="overrideFor(activePlatform.id).collectionName" class="input" maxlength="100" placeholder="可选；填写该账号中已存在的合集名称" />
               <small>合集不存在或账号暂不支持时，发布器会跳过归集并继续发布。</small>
@@ -2906,6 +3144,31 @@ onBeforeUnmount(() => {
 .video-repost-account { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; align-items: center; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
 .video-repost-account select { grid-column: 1 / -1; }
 .video-poi-account { display: grid; gap: 7px; padding: 8px; border: 1px solid var(--line); border-radius: 6px; }
+.wechat-location-account { gap: 4px; padding: 0; border: 0; border-radius: 0; }
+.wechat-location-trigger { display: flex; width: 100%; min-width: 0; min-height: 44px; align-items: center; gap: 10px; padding: 6px 12px; border: 1px solid #dedfe2; border-radius: 8px; background: #fff; color: #2c2c2c; text-align: left; cursor: pointer; }
+.wechat-location-trigger:hover, .wechat-location-trigger:focus-visible { border-color: #ff963f; outline: none; }
+.wechat-location-mark { width: 20px; height: 20px; flex: 0 0 auto; fill: #ff9845; }
+.wechat-location-current { display: grid; min-width: 0; flex: 1; gap: 2px; }
+.wechat-location-current strong { overflow: hidden; color: #303030; font-size: var(--fs-body-sm); font-weight: var(--fw-medium); text-overflow: ellipsis; white-space: nowrap; }
+.wechat-location-current small { overflow: hidden; color: #a3a3a3; font-size: var(--fs-caption); text-overflow: ellipsis; white-space: nowrap; }
+.wechat-location-caret { width: 8px; height: 8px; flex: 0 0 auto; margin: -4px 3px 0 auto; transform: rotate(45deg); border-right: 2px solid #b9b9b9; border-bottom: 2px solid #b9b9b9; }
+.wechat-location-dropdown { overflow: hidden; border-radius: 8px; background: #fff; color: #262626; }
+.wechat-location-search { padding: 10px 12px; border-bottom: 1px solid #f4f4f4; }
+.wechat-location-search :deep(.el-input__wrapper) { min-height: 42px; padding: 0 12px; border: 1px solid #e2e2e2; border-radius: 8px; background: #fff; box-shadow: none; }
+.wechat-location-search :deep(.el-input__wrapper.is-focus) { border-color: #ff963f; box-shadow: 0 0 0 1px #ff963f; }
+.wechat-location-search :deep(.el-input__inner) { color: #303030; font-size: var(--fs-body-sm); }
+.wechat-location-search :deep(.el-input__inner::placeholder) { color: #b8b8b8; }
+.wechat-location-search-icon { width: 18px; height: 18px; fill: none; stroke: #999; stroke-linecap: round; stroke-width: 2; }
+.wechat-location-options { max-height: 280px; overflow-y: auto; overscroll-behavior: contain; }
+.wechat-location-none, .wechat-location-option { display: grid; width: 100%; min-height: 40px; align-content: center; gap: 3px; padding: 8px 12px; border: 0; background: #fff; color: #2a2a2a; text-align: left; cursor: pointer; }
+.wechat-location-none { background: #fafafa; font-size: var(--fs-body-sm); }
+.wechat-location-option { min-height: 60px; }
+.wechat-location-option:hover, .wechat-location-none:hover, .wechat-location-option:focus-visible, .wechat-location-none:focus-visible { background: #f8f8f8; outline: none; }
+.wechat-location-option strong { overflow: hidden; font-size: var(--fs-body-sm); font-weight: var(--fw-medium); text-overflow: ellipsis; white-space: nowrap; }
+.wechat-location-option small { overflow: hidden; color: #aaa; font-size: var(--fs-caption); text-overflow: ellipsis; white-space: nowrap; }
+.wechat-location-status { display: block; padding: 10px 12px; color: #a2a2a2; font-size: var(--fs-caption); }
+.wechat-location-retry { margin-left: 5px; border: 0; background: transparent; color: #315cff; cursor: pointer; }
+.video-create-page :deep(.wechat-location-popper.el-popover) { max-width: calc(100vw - 24px); overflow: hidden; border: 1px solid #ededed; border-radius: 12px; box-shadow: 0 8px 26px rgb(0 0 0 / 12%); }
 .video-poi-search-row { display: flex; gap: 6px; min-width: 0; }
 .video-poi-search-row .input { flex: 1; }
 .video-poi-city { display: flex; gap: 7px; align-items: center; }

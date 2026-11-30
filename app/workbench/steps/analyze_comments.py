@@ -13,12 +13,17 @@ from typing import Callable
 
 from ..archive import _assert_contained
 from ..models import ArtifactRecord, CommentRecord, StepStatus
-from ..providers import get_model_capability
+from ..providers import doubao_cli, get_model_capability
 from ..model_profiles import task_model_settings
 from ..runner import RunnerError, StepContext, StepResult, TaskCancelled
 from ..repository import _artifact_from_row
 from .artifact_store import register_bytes
-from .model_call import authorized_model_call, configured_model_id, configured_provider_id
+from ..knowledge_card_options import DOUBAO_CLI
+from .model_call import (
+    authorized_doubao_cli_call,
+    authorized_model_call,
+    configured_text_ai,
+)
 
 
 _FALLBACK_INPUT_BUDGET = 48 * 1024
@@ -127,9 +132,20 @@ def analyze_comments(
         raise ValueError("select_count must not be negative")
     ranked = rank_comment_candidates(comments)
     if not ranked:
+        setattr(context, "_comment_analysis_coverage", {
+            "mode": "full", "original_count": 0, "unique_text_count": 0,
+            "candidate_text_count": 0, "candidate_original_count": 0,
+            "analyzed_original_count": 0, "attempted_original_count": 0,
+            "not_selected_original_count": 0, "empty_text_original_count": 0,
+            "excluded_by_candidate_limit_original_count": 0,
+            "unanalysed_original_count": 0, "unanalysed_candidate_original_count": 0,
+            "completed_batches": 0, "total_batches": 0, "incomplete_batch_count": 0,
+            "input_tokens": 0, "output_tokens": 0, "estimated_cost_cny": "0",
+            "unknown_cost": True, "usage_available": False,
+            "budget_cny": 0, "token_budget": 0, "stop_reason": None,
+        })
         return CommentAnalysis([], [], [], [], [], [], [])
-    model_id = configured_model_id(context)
-    provider_id = configured_provider_id(context)
+    provider_id, model_id = configured_text_ai(context)
 
     comment_note = _comment_note_artifact(context)
     source_artifact_id = comment_note.id
@@ -152,6 +168,9 @@ def analyze_comments(
     questions: list[str] = []
     disagreements: list[str] = []
     claims: list[str] = []
+    completed_batches = 0
+    attempted_ids: set[str] = set()
+    stop_reason: str | None = None
 
     cached_batches = _load_resumable_batches(context, source_artifact_id, provider_id, model_id)
     for index, batch in enumerate(batches, start=1):
@@ -170,23 +189,45 @@ def analyze_comments(
             cached_payload, raw_artifact = cached
             raw_text = str(cached_payload["raw_response_text"])
             request_id = cached_payload.get("request_id")
+            attempted_ids.update(ids)
         else:
-            response = authorized_model_call(
-                context,
-                model_id=model_id,
-                input_artifact_ids=[source_artifact_id],
-                consent_artifact_ids=[source_artifact_id],
-                input_detail={
-                    "batch_index": index,
-                    "batch_count": len(batches),
-                    "comment_ids": ids,
-                    "comment_count": len(ids),
-                    "partition_basis": "max 100 comments or 48 KiB UTF-8 JSON; comments are not truncated",
-                },
-                operation=lambda provider, prompt=prompt, text=user_text: provider.analyze_text(  # type: ignore[attr-defined]
-                    prompt, text, model_id
-                ),
-            )
+            if _has_prior_comment_analysis_attempt(context, index):
+                attempted_ids.update(ids)
+                stop_reason = (
+                    f"第 {index} 批已有模型调用记录，但没有与当前输入匹配且校验通过的原始响应；"
+                    "为避免重复调用或重复计费，本次未自动重发。"
+                )
+                break
+            input_detail = {
+                "batch_index": index,
+                "batch_count": len(batches),
+                "comment_ids": ids,
+                "comment_count": len(ids),
+                "prompt_version": _COMMENT_ANALYSIS_PROMPT_VERSION,
+                "partition_basis": "max 100 comments or 48 KiB UTF-8 JSON; comments are not truncated",
+            }
+            attempted_ids.update(ids)
+            if provider_id == DOUBAO_CLI:
+                response = authorized_doubao_cli_call(
+                    context,
+                    model_id=model_id,
+                    input_artifact_ids=[source_artifact_id],
+                    input_detail=input_detail,
+                    operation=lambda prompt=prompt, text=user_text: doubao_cli.analyze_text(
+                        prompt, text, model_id, context.cancel_event, context.skip_event
+                    ),
+                )
+            else:
+                response = authorized_model_call(
+                    context,
+                    model_id=model_id,
+                    input_artifact_ids=[source_artifact_id],
+                    consent_artifact_ids=[source_artifact_id],
+                    input_detail=input_detail,
+                    operation=lambda provider, prompt=prompt, text=user_text: provider.analyze_text(  # type: ignore[attr-defined]
+                        prompt, text, model_id
+                    ),
+                )
             if context.cancel_event.is_set():
                 raise TaskCancelled
             raw_text = str(response.text)  # type: ignore[attr-defined]
@@ -221,28 +262,65 @@ def analyze_comments(
                 and reason.strip()
             ):
                 selected_by_id.setdefault(comment_id, (category, reason.strip()[:500]))
+        batch_labels: dict[str, list[str]] = {}
+        seen_classification_ids: set[str] = set()
+        duplicate_classification_ids: set[str] = set()
         for row in _object_list(parsed.get("classifications")):
             comment_id = row.get("comment_id")
             raw_labels = row.get("labels")
-            if not isinstance(comment_id, str) or comment_id not in batch_known or not isinstance(raw_labels, list):
+            if not isinstance(comment_id, str) or comment_id not in batch_known:
                 continue
-            labels = _unique_strings([
-                value for value in raw_labels
-                if isinstance(value, str) and value in _CLASSIFICATION_LABELS and value != "待复核"
-            ])[:3]
+            if comment_id in seen_classification_ids:
+                duplicate_classification_ids.add(comment_id)
+                continue
+            seen_classification_ids.add(comment_id)
+            if (
+                not isinstance(raw_labels, list) or not raw_labels or len(raw_labels) > 3
+                or any(not isinstance(value, str) or value not in _CLASSIFICATION_LABELS for value in raw_labels)
+            ):
+                continue
+            labels = _unique_strings(raw_labels)
             if labels:
-                labels_by_id[comment_id] = labels
+                batch_labels[comment_id] = labels
+        for comment_id in duplicate_classification_ids:
+            batch_labels.pop(comment_id, None)
+        labels_by_id.update(batch_labels)
         themes.extend(_string_list(parsed.get("themes")))
         questions.extend(_string_list(parsed.get("audience_questions")))
         disagreements.extend(_string_list(parsed.get("disagreements")))
         claims.extend(_string_list(parsed.get("claims_to_verify")))
         raw_batches.append({
             "batch_index": index,
-            "processed_comment_ids": ids,
+            "processed_comment_ids": [comment_id for comment_id in ids if comment_id in batch_labels],
+            "unclassified_comment_ids": [comment_id for comment_id in ids if comment_id not in batch_labels],
             "request_id": request_id,
             "raw_artifact_id": raw_artifact.id,
         })
+        if len(batch_labels) == len(ids):
+            completed_batches += 1
     setattr(context, "_comment_analysis_raw", raw_batches)
+
+    unanalysed_ids = [comment.platform_comment_id for comment in ranked if comment.platform_comment_id not in labels_by_id]
+    empty_text_original_count = sum(1 for comment in ranked if not comment.text.strip())
+    if unanalysed_ids:
+        coverage_reason = f"{len(unanalysed_ids)} 条评论未返回唯一且有效的分类，结果已标为待复核。"
+        stop_reason = f"{stop_reason}；{coverage_reason}" if stop_reason else coverage_reason
+    setattr(context, "_comment_analysis_coverage", {
+        "mode": "full", "original_count": len(ranked),
+        "unique_text_count": len({comment.text.strip() for comment in ranked}),
+        "candidate_text_count": len(ranked), "candidate_original_count": len(ranked),
+        "analyzed_original_count": len(labels_by_id), "attempted_original_count": len(attempted_ids),
+        "not_selected_original_count": 0, "empty_text_original_count": empty_text_original_count,
+        "excluded_by_candidate_limit_original_count": 0,
+        "unanalysed_original_count": len(unanalysed_ids),
+        "unanalysed_candidate_original_count": len(unanalysed_ids),
+        "completed_batches": completed_batches, "total_batches": len(batches),
+        "incomplete_batch_count": max(0, len(batches) - completed_batches),
+        "input_tokens": 0, "output_tokens": 0, "estimated_cost_cny": "0",
+        "unknown_cost": True, "usage_available": False,
+        "budget_cny": 0, "token_budget": 0,
+        "stop_reason": stop_reason,
+    })
 
     selected: list[SelectedComment] = []
     for comment in ranked if select_count else []:
@@ -274,7 +352,7 @@ def analyze_comments(
         audience_questions=_unique_strings(questions),
         disagreements=_unique_strings(disagreements),
         claims_to_verify=_unique_strings(claims),
-        processed_comment_ids=[comment.platform_comment_id for comment in ranked],
+        processed_comment_ids=[comment.platform_comment_id for comment in ranked if comment.platform_comment_id in labels_by_id],
     )
 
 
@@ -291,8 +369,10 @@ def analyze_collected_comments(context: StepContext) -> StepResult:
         analysis = analyze_economically(context, comments, options)
     else:
         analysis = analyze_comments(context, comments)
-    model_id = configured_model_id(context) if comments else None
-    provider_id = configured_provider_id(context) if comments else None
+    if comments:
+        provider_id, model_id = configured_text_ai(context)
+    else:
+        provider_id, model_id = None, None
     payload = {
         "schema_version": 3 if options is not None else 2,
         "provider_id": provider_id,
@@ -370,13 +450,35 @@ def analyze_collected_comments(context: StepContext) -> StepResult:
                 comments_markdown=comment_path.read_text(encoding="utf-8"),
                 archive_metadata=archive_metadata,
                 comment_analysis_markdown=_analysis_markdown(analysis),
+                comments_filename=Path(comment_note.path).name,
+                comment_analysis_filename=Path(markdown_artifact.path).name,
             ),
             {"media_type": "text/markdown", "scope": "video_notes", "source_artifact_ids": source_ids, "comments_artifact_id": comment_note.id},
         )
     except (OSError, RuntimeError, ValueError, UnicodeError, sqlite3.Error) as exc:
         summary_error = f"汇总资料未生成：{exc}；评论和分析原件仍可查看。"
+    unanalysed_candidates = (
+        coverage.get("unanalysed_candidate_original_count", coverage.get("unanalysed_original_count", 0))
+        if isinstance(coverage, dict) else 0
+    )
+    incomplete_batches = coverage.get("incomplete_batch_count", 0) if isinstance(coverage, dict) else 0
+    stop_reason = coverage.get("stop_reason") if isinstance(coverage, dict) else None
+    final_reason = stop_reason or summary_error
+    if (
+        final_reason is None
+        and (
+            (isinstance(unanalysed_candidates, int) and unanalysed_candidates > 0)
+            or (isinstance(incomplete_batches, int) and incomplete_batches > 0)
+        )
+    ):
+        final_reason = "仍有候选评论或批次未完成，请查看覆盖范围与模型调用记录。"
     return StepResult(
-        status=StepStatus.PARTIAL.value if isinstance(coverage, dict) and (coverage.get("unanalysed_original_count") or coverage.get("stop_reason")) else StepStatus.COMPLETED.value,
+        status=StepStatus.PARTIAL.value if (
+            summary_error
+            or (isinstance(unanalysed_candidates, int) and unanalysed_candidates > 0)
+            or (isinstance(incomplete_batches, int) and incomplete_batches > 0)
+            or (isinstance(stop_reason, str) and bool(stop_reason))
+        ) else StepStatus.COMPLETED.value,
         artifact_ids=[
             *[
                 artifact_id
@@ -392,7 +494,7 @@ def analyze_collected_comments(context: StepContext) -> StepResult:
             "comment_count": len(comments),
             "selected_count": len(analysis.selected),
             "processed_comment_count": len(analysis.processed_comment_ids),
-            "stop_reason": coverage.get("stop_reason") if isinstance(coverage, dict) else None,
+            "stop_reason": final_reason,
             "scope": "本次采集到的公开评论；观点与待核实事实分开标注",
             "summary_warning": summary_error,
         }},
@@ -510,6 +612,32 @@ def _load_resumable_batches(
         except (OSError, RuntimeError, ValueError, TypeError, UnicodeError, json.JSONDecodeError, RunnerError):
             continue
     return cached
+
+
+# 作者：zhw，时间：2026-11-27 21:16:19。响应缓存丢失时按模型调用记录阻止自动重发，避免中断恢复造成重复计费。
+def _has_prior_comment_analysis_attempt(context: StepContext, batch_index: int) -> bool:
+    """Fail closed when a batch may have reached the provider but its response is unusable."""
+    with context.repository.database.transaction() as connection:
+        rows = connection.execute(
+            "SELECT usage_json FROM model_runs WHERE task_id = ? AND step_id = ?",
+            (context.task.id, context.step.id),
+        ).fetchall()
+    for row in rows:
+        try:
+            usage = json.loads(row["usage_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            return True
+        if not isinstance(usage, dict):
+            return True
+        detail = usage.get("input_detail")
+        if not isinstance(detail, dict):
+            return True
+        recorded_index = detail.get("batch_index")
+        if type(recorded_index) is not int:
+            return True
+        if recorded_index == batch_index:
+            return True
+    return False
 
 
 def _model_input_limit(context: StepContext) -> int:

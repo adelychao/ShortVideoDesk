@@ -7,13 +7,15 @@ import json
 import re
 from typing import Any
 
+from ..knowledge_card_options import DOUBAO_CLI
+from ..providers import doubao_cli
 from ..runner import RunnerError, StepContext, StepResult, TaskCancelled
 from ..script_styles import (
     build_script_style_snapshot,
     load_task_script_style_snapshot,
 )
 from .artifact_store import register_bytes
-from .model_call import authorized_model_call, configured_model_id
+from .model_call import authorized_doubao_cli_call, authorized_model_call, configured_text_ai
 from .reconcile_transcript import extract_review_copy_text
 from .text_analysis_common import (
     json_bytes,
@@ -35,7 +37,7 @@ def generate_scripts(
     selection_artifact_id: str | None = None,
     comment_analysis_artifact_id: str | None = None,
 ) -> list[dict[str, object]]:
-    model_id = configured_model_id(context)
+    provider_id, model_id = configured_text_ai(context)
     all_sources = text_inputs(context, include_ocr=False, include_comments=False)
     requested = text_artifact_ids or [item.id for item in all_sources]
     sources = [task_artifact(context, artifact_id) for artifact_id in requested]
@@ -174,22 +176,34 @@ def generate_scripts(
         for item in reference_notes
         if isinstance(item, dict)
     ]
-    response = authorized_model_call(
-        context,
-        model_id=model_id,
-        input_artifact_ids=input_ids,
-        consent_artifact_ids=input_ids,
-        input_detail={
-            "source_artifact_ids": [item.id for item in sources],
-            "comment_analysis_artifact_id": comment_source.id if selected_comments and comment_source else None,
-            "comment_ids": [str(item.get("comment_id")) for item in selected_comments],
-            "style_ids": selected_style_ids,
-            "style_names": [str(item["name"]) for item in selected_styles],
-            "reference_documents": reference_detail,
-            "selection_artifact_id": selection_artifact_id,
-        },
-        operation=lambda provider: provider.analyze_text(prompt, user_text, model_id),  # type: ignore[attr-defined]
-    )
+    input_detail = {
+        "source_artifact_ids": [item.id for item in sources],
+        "comment_analysis_artifact_id": comment_source.id if selected_comments and comment_source else None,
+        "comment_ids": [str(item.get("comment_id")) for item in selected_comments],
+        "style_ids": selected_style_ids,
+        "style_names": [str(item["name"]) for item in selected_styles],
+        "reference_documents": reference_detail,
+        "selection_artifact_id": selection_artifact_id,
+    }
+    if provider_id == DOUBAO_CLI:
+        response = authorized_doubao_cli_call(
+            context,
+            model_id=model_id,
+            input_artifact_ids=input_ids,
+            input_detail=input_detail,
+            operation=lambda: doubao_cli.analyze_text(
+                prompt, user_text, model_id, context.cancel_event, context.skip_event
+            ),
+        )
+    else:
+        response = authorized_model_call(
+            context,
+            model_id=model_id,
+            input_artifact_ids=input_ids,
+            consent_artifact_ids=input_ids,
+            input_detail=input_detail,
+            operation=lambda provider: provider.analyze_text(prompt, user_text, model_id),  # type: ignore[attr-defined]
+        )
     raw_text = str(response.text)  # type: ignore[attr-defined]
     raw_artifact = register_bytes(
         context,
@@ -237,7 +251,6 @@ def generate_scripts(
 
 
 def generate_scripts_step(context: StepContext) -> StepResult:
-    model_id = configured_model_id(context)
     selection_artifact = None
     for artifact_id in context.step.input_artifact_ids:
         artifact = task_artifact(context, artifact_id)
@@ -288,6 +301,7 @@ def generate_scripts_step(context: StepContext) -> StepResult:
         selection_artifact_id=selection_artifact.id,
         comment_analysis_artifact_id=comment_analysis_id,
     )
+    model_id = str(drafts[0]["model_id"]) if drafts else configured_text_ai(context)[1]
     outputs = []
     for draft in drafts:
         body = str(draft["body"])

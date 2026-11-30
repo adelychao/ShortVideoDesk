@@ -10,7 +10,7 @@ from typing import Iterator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "workbench.sqlite3"
-SCHEMA_VERSION = 36
+SCHEMA_VERSION = 39
 BUSY_TIMEOUT_MS = 15_000
 
 
@@ -569,6 +569,25 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
             error_message TEXT, created_at TEXT NOT NULL, finished_at TEXT
         )""",
         "CREATE INDEX idx_article_generation_jobs_created ON article_generation_jobs(created_at DESC)",
+    ),
+    37: (
+        """CREATE TABLE knowledge_card_task_options (
+            task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+            execution TEXT NOT NULL CHECK (execution IN ('cloud_api', 'doubao_cli')),
+            cli_authorized_at TEXT,
+            CHECK (
+                (execution = 'cloud_api' AND cli_authorized_at IS NULL)
+                OR (execution = 'doubao_cli' AND cli_authorized_at IS NOT NULL)
+            )
+        )""",
+    ),
+    38: (
+        """ALTER TABLE knowledge_card_task_options
+           ADD COLUMN execution_scope TEXT NOT NULL DEFAULT 'knowledge_cards'
+           CHECK (execution_scope IN ('knowledge_cards', 'text_ai'))""",
+    ),
+    39: (
+        "ALTER TABLE tasks ADD COLUMN main_workflow_elapsed_seconds INTEGER",
     ),
 }
 

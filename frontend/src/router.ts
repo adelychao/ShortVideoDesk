@@ -215,7 +215,7 @@ const router = createRouter({
     { path: '/video-publish/new', name: 'video-publish-create', component: () => import('./views/VideoPublishCreateView.vue'), meta: { title: '发布视频' } },
     { path: '/video-publish/:batchId', name: 'video-publish-detail', component: () => import('./views/VideoPublishDetailView.vue'), meta: { title: '发布任务详情' } },
     { path: '/accounts', name: 'accounts', component: () => import('./views/AccountsView.vue'), meta: { title: '账号管理' } },
-    { path: '/settings', name: 'settings', component: SettingsView, meta: { title: '知识库与设置' } },
+    { path: '/settings', name: 'settings', component: SettingsView, meta: { title: '系统设置' } },
   ],
   scrollBehavior() {
     return { top: 0 }

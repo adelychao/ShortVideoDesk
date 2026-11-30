@@ -12,7 +12,15 @@ import 'element-plus/es/components/tag/style/css'
 import { ApiError, api } from '../api/client'
 import type { ModelCapabilityStatus, ModelProfile, ModelProviderOption, SaveModelProfileRequest } from '../api/types'
 
-const props = defineProps<{ providers: ModelProviderOption[] }>()
+// zhw 2026-11-27 10:12:30 支持从「语音转写」页跳转：initialProfileId 直接打开指定档案，openCreate 打开新建表单。
+const props = withDefaults(defineProps<{
+  providers: ModelProviderOption[]
+  initialProfileId?: string
+  openCreate?: boolean
+}>(), {
+  initialProfileId: '',
+  openCreate: false,
+})
 const emit = defineEmits<{
   (event: 'default-profile-updated', profile: ModelProfile | null): void
 }>()
@@ -354,7 +362,13 @@ async function inspectCapability(): Promise<void> {
   }
 }
 
-onMounted(() => void loadProfiles())
+onMounted(async () => {
+  // zhw 2026-11-27 10:52:33 父组件会在切换后立即清掉跳转参数，挂载时先同步捕获，避免异步加载后读到空值。
+  const initialId = props.initialProfileId
+  const shouldCreate = props.openCreate
+  await loadProfiles(initialId || undefined)
+  if (shouldCreate) createProfile()
+})
 </script>
 
 <template>
@@ -498,6 +512,6 @@ onMounted(() => void loadProfiles())
 .model-profile-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line); }
 .model-profile-actions .el-button { margin-left: 0; }
 .model-profile-delete { margin-left: auto; }
-@media (max-width: 900px) { .model-profiles-layout { grid-template-columns: 1fr; } .model-profile-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); } }
+@media (max-width: 1400px) { .model-profiles-layout { grid-template-columns: 1fr; } .model-profile-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); } }
 @media (max-width: 560px) { .model-profile-fields { grid-template-columns: 1fr; gap: 6px; } .model-profile-fields > .form-label { margin-top: 8px; } }
 </style>

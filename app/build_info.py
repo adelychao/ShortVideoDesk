@@ -20,7 +20,6 @@ def calculate_build_id(project_root: Path = PROJECT_ROOT) -> str:
         project_root / "stop.py",
         project_root / "start.command",
         project_root / "start.sh",
-        project_root / "start.bat",
         project_root / "start-local.cmd",
         project_root / "stop.command",
         project_root / "stop.sh",

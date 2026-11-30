@@ -1,10 +1,12 @@
 import hashlib
 import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
 
 from app.workbench import api
+from app.workbench.config import AppConfig
 from app.workbench.database import Database
 from app.workbench.runner import RunnerError, TaskRunner
 
@@ -61,6 +63,72 @@ def test_followup_analysis_binds_current_note_and_consent(tmp_path, monkeypatch)
     assert json.loads(step['input_artifact_ids_json']) == ['note']
     assert json.loads(consent['artifact_ids_json']) == ['note']
     assert runner._queue.get_nowait().selected_step_id == step_id
+
+
+def test_task_detail_keeps_main_duration_through_followup_and_reindex(tmp_path, monkeypatch):
+    db = setup_task(tmp_path)
+    config = AppConfig(db)
+    with db.transaction(write=True) as c:
+        c.execute("INSERT INTO settings VALUES ('archive_root', ?, '2026-01-01T00:00:00+00:00')", (json.dumps(str(tmp_path)),))
+        c.execute("""UPDATE task_steps SET started_at='2026-01-01T00:00:02+00:00',
+                     finished_at='2026-01-01T00:01:40+00:00' WHERE id='s'""")
+        c.execute("""INSERT INTO task_steps (id,task_id,kind,ordinal,status,depends_on_json,
+                     input_artifact_ids_json,output_artifact_ids_json,started_at,finished_at)
+                     VALUES ('index','t','index',1,'completed','["s"]','[]','[]',
+                             '2026-01-01T00:01:40+00:00','2026-01-01T00:02:00+00:00')""")
+        c.execute("UPDATE tasks SET updated_at='2026-01-02T00:00:00+00:00' WHERE id='t'")
+    runner = TaskRunner(db, config)
+    monkeypatch.setattr(api, '_runner', lambda _: runner)
+    monkeypatch.setattr(runner, 'start', lambda: None)
+    monkeypatch.setattr('app.workbench.model_profiles.task_model_settings', lambda *_: {'model_provider': 'zhipu', 'model_id': 'model'})
+
+    expected_timing = {'running_since': None, 'elapsed_seconds': 118}
+    assert api.task_detail('t', None)['main_workflow_timing'] == expected_timing
+    step_id = runner.enqueue_followup_comment_analysis('t')
+    assert api.task_detail('t', None)['main_workflow_timing'] == expected_timing
+
+    with db.transaction(write=True) as c:
+        c.execute("UPDATE tasks SET status='running' WHERE id='t'")
+        c.execute("UPDATE task_steps SET status='running', started_at='2026-01-02T00:00:10+00:00' WHERE id=?", (step_id,))
+    assert api.task_detail('t', None)['main_workflow_timing'] == expected_timing
+
+    with db.transaction(write=True) as c:
+        c.execute("UPDATE tasks SET status='partial' WHERE id='t'")
+        c.execute("UPDATE task_steps SET status='failed', finished_at='2026-01-02T00:00:40+00:00' WHERE id=?", (step_id,))
+    with runner._lock:
+        runner._queued_ids.remove('t')
+    runner.retry_step('t', step_id)
+    with db.transaction() as c:
+        assert c.execute("SELECT status FROM task_steps WHERE id='index'").fetchone()['status'] == 'queued'
+    assert api.task_detail('t', None)['main_workflow_timing'] == expected_timing
+
+    with db.transaction(write=True) as c:
+        c.execute("UPDATE tasks SET status='completed', updated_at='2026-01-03T00:00:00+00:00' WHERE id='t'")
+        c.execute("""UPDATE task_steps SET status='completed', started_at='2026-01-02T00:05:00+00:00',
+                     finished_at='2026-01-02T00:06:00+00:00' WHERE id IN ('index', ?)""", (step_id,))
+    assert api.task_detail('t', None)['main_workflow_timing'] == expected_timing
+
+
+def test_task_detail_uses_step_times_for_legacy_task_without_index(tmp_path, monkeypatch):
+    db = setup_task(tmp_path)
+    runner = TaskRunner(db, AppConfig(db))
+    monkeypatch.setattr(api, '_runner', lambda _: runner)
+    with db.transaction(write=True) as c:
+        c.execute("UPDATE tasks SET status='running' WHERE id='t'")
+        c.execute("UPDATE task_steps SET status='running', started_at='2026-01-01T00:00:02+00:00' WHERE id='s'")
+
+    assert api.task_detail('t', None)['main_workflow_timing'] == {
+        'running_since': datetime(2026, 1, 1, 0, 0, 2, tzinfo=timezone.utc),
+        'elapsed_seconds': None,
+    }
+
+    with db.transaction(write=True) as c:
+        c.execute("UPDATE task_steps SET status='completed', finished_at='2026-01-01T00:01:40+00:00' WHERE id='s'")
+        c.execute("""INSERT INTO task_steps (id,task_id,kind,ordinal,status,depends_on_json,
+                     input_artifact_ids_json,output_artifact_ids_json,started_at)
+                     VALUES ('followup','t','analyze_comments',1,'running','[]','["note"]','[]',
+                             '2026-01-02T00:00:10+00:00')""")
+    assert api.task_detail('t', None)['main_workflow_timing'] == {'running_since': None, 'elapsed_seconds': 98}
 
 
 def test_followup_analysis_rejects_stale_comment_note(tmp_path, monkeypatch):

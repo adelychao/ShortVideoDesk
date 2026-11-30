@@ -51,6 +51,7 @@ from .collection_sources import (
 )
 from .repository import TaskRepository, _asset_from_row, _artifact_from_row
 from .script_styles import MAX_SELECTED_SCRIPT_STYLES
+from .task_timing import freeze_main_workflow_timing, main_workflow_steps
 from .uploads import UploadError, UploadReceipt, delete_upload, get_upload
 
 
@@ -181,6 +182,9 @@ class _DownloadStepHandler:
             account_id=account_id,
             database=context.repository.database,
             download_quality=context.download_quality,
+            metadata_callback=lambda metadata: self.runner._sync_download_source_metadata(
+                context.task.id, context.task.source, metadata
+            ),
         )
         # Serialize the final cancellation check with publication/registration.
         # cancel() uses the same lock, so it either wins before publication or
@@ -366,6 +370,9 @@ class TaskRunner:
         with self._lock:
             if self._started:
                 return
+            from .providers.doubao_cli import reset_shutdown_state
+
+            reset_shutdown_state()
             self.database.migrate()
             from .migration import import_legacy_jobs
 
@@ -385,7 +392,10 @@ class TaskRunner:
             self._started = True
 
     def stop(self) -> None:
-        """Stop accepting queued work during application shutdown."""
+        """Stop workers and terminate any local Doubao CLI process during shutdown."""
+        from .providers.doubao_cli_login import shutdown_login
+
+        shutdown_login()
         with self._lock:
             if not self._started:
                 return
@@ -394,6 +404,9 @@ class TaskRunner:
             self._started = False
             for _ in workers:
                 self._queue.put(None)
+        from .providers.doubao_cli import shutdown_active_processes
+
+        shutdown_active_processes()
         for worker in workers:
             if worker.is_alive():
                 worker.join(timeout=2)
@@ -417,6 +430,9 @@ class TaskRunner:
         allow_first_frame: bool = False,
         step_kinds: list[StepKind] | None = None,
         comment_sort_order: str = "likes_desc",
+        knowledge_card_execution: str = "cloud_api",
+        knowledge_card_cli_authorized: bool = False,
+        text_ai_execution_scope: str = "knowledge_cards",
     ) -> tuple[AssetRecord, TaskRecord]:
         """Create a task with only a sanitized source stored in SQLite."""
         self.start()
@@ -451,7 +467,13 @@ class TaskRunner:
         if comment_sort_order not in {"likes_desc", "time_desc", "time_asc"}:
             raise ValueError("comment sort order is invalid")
         steps = _new_task_steps(selected)
-        asset, task = self.repository.create_task(source, steps)
+        asset, task = self.repository.create_task(
+            source,
+            steps,
+            knowledge_card_execution=knowledge_card_execution,
+            knowledge_card_cli_authorized=knowledge_card_cli_authorized,
+            text_ai_execution_scope=text_ai_execution_scope,
+        )
         if StepKind.COMMENTS in selected:
             with self.database.transaction(write=True) as connection:
                 connection.execute(
@@ -468,6 +490,9 @@ class TaskRunner:
         *,
         local_source_id: str | None = None,
         step_kinds: list[StepKind] | None = None,
+        knowledge_card_execution: str = "cloud_api",
+        knowledge_card_cli_authorized: bool = False,
+        text_ai_execution_scope: str = "knowledge_cards",
     ) -> tuple[AssetRecord, TaskRecord, UploadReceipt]:
         """Create an import task from staged upload or registered local media."""
         self.start()
@@ -508,7 +533,13 @@ class TaskRunner:
         if any(kind in selected for kind in (StepKind.ANALYZE_STRUCTURE, StepKind.KNOWLEDGE_CARDS, StepKind.GENERATE_SCRIPTS)) and StepKind.TRANSCRIBE not in selected:
             raise ValueError("text analysis requires transcription")
         steps = _new_task_steps(selected)
-        asset, task = self.repository.create_task(source, steps)
+        asset, task = self.repository.create_task(
+            source,
+            steps,
+            knowledge_card_execution=knowledge_card_execution,
+            knowledge_card_cli_authorized=knowledge_card_cli_authorized,
+            text_ai_execution_scope=text_ai_execution_scope,
+        )
         return asset, task, receipt
 
     def enqueue(
@@ -574,7 +605,16 @@ class TaskRunner:
             self._queue.put(_QueueItem(task_id, source_text, bool(allow_first_frame), callback))
         self._emit(callback, status="queued", message="等待处理")
 
-    def enqueue_followup_structure(self, task_id: str, *, transcript_artifact_id: str, ocr_artifact_id: str | None, provider_id: str, model_id: str) -> str:
+    def enqueue_followup_structure(
+        self,
+        task_id: str,
+        *,
+        transcript_artifact_id: str,
+        ocr_artifact_id: str | None,
+        provider_id: str,
+        model_id: str,
+        execution: str = "cloud_api",
+    ) -> str:
         self.start()
         root = self.require_archive_root()
         source_ids = [transcript_artifact_id] + ([ocr_artifact_id] if ocr_artifact_id else [])
@@ -602,8 +642,16 @@ class TaskRunner:
                     raise RunnerError("text_artifact_invalid", "所选文本不可用或已被外部修改，请刷新后重新选择。", status_code=409) from None
             from .model_profiles import task_model_settings
             settings = task_model_settings(self.config, task_id)
-            if settings.get("model_provider") != provider_id or settings.get("model_id") != model_id:
-                raise RunnerError("model_changed", "模型配置已变化，请刷新后重新确认。")
+            if execution == "cloud_api":
+                if settings.get("model_provider") != provider_id or settings.get("model_id") != model_id:
+                    raise RunnerError("model_changed", "模型配置已变化，请刷新后重新确认。")
+                consent_provider_id = provider_id
+            elif execution == "doubao_cli":
+                if provider_id != "doubao_cli":
+                    raise RunnerError("model_changed", "本机豆包模型配置已变化，请刷新后重新确认。")
+                consent_provider_id = "doubao_cli"
+            else:
+                raise RunnerError("invalid_execution", "内容结构分析执行方式无效。", status_code=422)
             step_id, now = uuid.uuid4().hex, _utc_now_iso()
             with self.database.transaction(write=True) as connection:
                 current = connection.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -613,9 +661,10 @@ class TaskRunner:
                     current_source = connection.execute("SELECT sha256, kind FROM artifacts WHERE id = ? AND task_id = ?", (row["id"], task_id)).fetchone()
                     if current_source is None or current_source["sha256"] != row["sha256"] or current_source["kind"] != row["kind"]:
                         raise RunnerError("text_artifact_invalid", "所选文本已变化，请刷新后重试。")
+                freeze_main_workflow_timing(connection, task, main_workflow_steps(connection, task))
                 ordinal = connection.execute("SELECT COALESCE(MAX(ordinal), -1) + 1 FROM task_steps WHERE task_id = ?", (task_id,)).fetchone()[0]
                 connection.execute("""INSERT INTO task_steps (id, task_id, kind, ordinal, status, depends_on_json, input_artifact_ids_json, output_artifact_ids_json, progress, message, error_code, retry_count, started_at, finished_at) VALUES (?, ?, ?, ?, 'queued', '[]', ?, '[]', NULL, ?, NULL, 0, NULL, NULL)""", (step_id, task_id, StepKind.ANALYZE_STRUCTURE.value, ordinal, json.dumps(source_ids, separators=(",", ":")), "等待按需分析"))
-                connection.execute("""INSERT INTO consents (id, task_id, step_kind, provider_id, model_id, artifact_ids_json, authorized, authorized_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)""", (uuid.uuid4().hex, task_id, StepKind.ANALYZE_STRUCTURE.value, settings.get("model_provider"), settings.get("model_id"), json.dumps(source_ids, separators=(",", ":")), now))
+                connection.execute("""INSERT INTO consents (id, task_id, step_kind, provider_id, model_id, artifact_ids_json, authorized, authorized_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)""", (uuid.uuid4().hex, task_id, StepKind.ANALYZE_STRUCTURE.value, consent_provider_id, model_id, json.dumps(source_ids, separators=(",", ":")), now))
                 connection.execute("UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?", (TaskStatus.QUEUED.value, now, task_id))
             self._queued_ids.add(task_id)
             self._cancel_events[task_id] = threading.Event()
@@ -690,11 +739,32 @@ class TaskRunner:
             if collection_state["status"] == "running":
                 raise RunnerError("comments_running", "评论仍在采集，请等待采集完成后再分析。", status_code=409)
 
-            settings = task_model_settings(self.config, task_id)
-            provider_id = settings.get("model_provider")
-            model_id = settings.get("model_id")
-            if not isinstance(provider_id, str) or not isinstance(model_id, str):
-                raise RunnerError("model_configuration_missing", "当前任务没有可用的文本模型配置。", status_code=409)
+            from .knowledge_card_options import DOUBAO_CLI, get_step_options
+            execution_options = get_step_options(self.database, task_id, StepKind.ANALYZE_COMMENTS.value)
+            if execution_options["execution"] == DOUBAO_CLI:
+                from .providers import doubao_cli
+                cli_status = doubao_cli.get_doubao_cli_status()
+                if cli_status.get("status") != "ready":
+                    raise RunnerError("doubao_not_logged_in", str(cli_status.get("message") or "豆包 CLI 当前不可用。"), status_code=409)
+                provider_id = DOUBAO_CLI
+                try:
+                    model_id = doubao_cli.resolve_model_id(
+                        self.config.get_settings().get("doubao_cli_model_id"),
+                        doubao_cli.list_models(),
+                    )
+                except doubao_cli.DoubaoCliError as exc:
+                    message = (
+                        "所选豆包模型不属于当前登录账号，请刷新模型列表并重新保存默认模型。"
+                        if exc.code == "doubao_model_unavailable"
+                        else "无法读取豆包模型列表，请刷新豆包账号设置后重试。"
+                    )
+                    raise RunnerError(exc.code, message, status_code=409) from None
+            else:
+                settings = task_model_settings(self.config, task_id)
+                provider_id = settings.get("model_provider")
+                model_id = settings.get("model_id")
+                if not isinstance(provider_id, str) or not isinstance(model_id, str):
+                    raise RunnerError("model_configuration_missing", "当前任务没有可用的文本模型配置。", status_code=409)
             step_id, now = uuid.uuid4().hex, _utc_now_iso()
             input_ids = json.dumps([note.id], separators=(",", ":"))
             with self.database.transaction(write=True) as connection:
@@ -707,6 +777,7 @@ class TaskRunner:
                 ).fetchone()
                 if current_note is None or str(current_note["sha256"]).casefold() != note.sha256.casefold():
                     raise RunnerError("comments_artifact_stale", "评论资料已变化，请刷新后重新确认。", status_code=409)
+                freeze_main_workflow_timing(connection, task, main_workflow_steps(connection, task))
                 ordinal = connection.execute(
                     "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM task_steps WHERE task_id = ?",
                     (task_id,),
@@ -839,10 +910,31 @@ class TaskRunner:
                 os.fsync(stream.fileno())
             _assert_contained(target, root, strict=True)
             now = _utc_now_iso()
-            from .model_profiles import task_model_settings
-            model_settings = task_model_settings(self.config, task_id)
-            provider_id = str(model_settings.get("model_provider"))
-            model_id = str(model_settings.get("model_id"))
+            from .knowledge_card_options import DOUBAO_CLI, get_step_options
+            execution_options = get_step_options(self.database, task_id, StepKind.GENERATE_SCRIPTS.value)
+            if execution_options["execution"] == DOUBAO_CLI:
+                from .providers import doubao_cli
+                cli_status = doubao_cli.get_doubao_cli_status()
+                if cli_status.get("status") != "ready":
+                    raise RunnerError("doubao_not_logged_in", str(cli_status.get("message") or "豆包 CLI 当前不可用。"), status_code=409)
+                provider_id = DOUBAO_CLI
+                try:
+                    model_id = doubao_cli.resolve_model_id(
+                        self.config.get_settings().get("doubao_cli_model_id"),
+                        doubao_cli.list_models(),
+                    )
+                except doubao_cli.DoubaoCliError as exc:
+                    message = (
+                        "所选豆包模型不属于当前登录账号，请刷新模型列表并重新保存默认模型。"
+                        if exc.code == "doubao_model_unavailable"
+                        else "无法读取豆包模型列表，请刷新豆包账号设置后重试。"
+                    )
+                    raise RunnerError(exc.code, message, status_code=409) from None
+            else:
+                from .model_profiles import task_model_settings
+                model_settings = task_model_settings(self.config, task_id)
+                provider_id = str(model_settings.get("model_provider"))
+                model_id = str(model_settings.get("model_id"))
             consent_ids = [*source_ids]
             if comment_ids and comment_analysis_artifact_id:
                 consent_ids.append(comment_analysis_artifact_id)
@@ -877,6 +969,7 @@ class TaskRunner:
                 ).fetchone()
                 if step_rows is None or step_rows["status"] not in {StepStatus.COMPLETED.value, StepStatus.PARTIAL.value}:
                     raise RunnerError("task_steps_incomplete", "原任务仍有未完成步骤，暂不能追加稿件生成。")
+                freeze_main_workflow_timing(connection, task, main_workflow_steps(connection, task))
                 ordinal_row = connection.execute("SELECT COALESCE(MAX(ordinal), -1) + 1 AS ordinal FROM task_steps WHERE task_id = ?", (task_id,)).fetchone()
                 ordinal = int(ordinal_row["ordinal"])
                 connection.execute(
@@ -989,6 +1082,11 @@ class TaskRunner:
             else:
                 ocr_settings = None
             with self.database.transaction(write=True) as connection:
+                main_steps = main_workflow_steps(connection, latest)
+                if all(step.id != step_id for step in main_steps):
+                    freeze_main_workflow_timing(connection, latest, main_steps)
+                elif latest.main_workflow_elapsed_seconds is not None:
+                    connection.execute("UPDATE tasks SET main_workflow_elapsed_seconds = NULL WHERE id = ?", (task_id,))
                 if ocr_resume_mode == "restart":
                     connection.execute(
                         "DELETE FROM local_ocr_checkpoints WHERE task_id = ? AND step_id = ?",
@@ -1136,7 +1234,7 @@ class TaskRunner:
                 ("等待更新索引", task_id),
             )
             connection.execute(
-                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ?",
+                "UPDATE tasks SET status = ?, updated_at = ?, main_workflow_elapsed_seconds = NULL WHERE id = ?",
                 (TaskStatus.RUNNING.value if scheduler_active else TaskStatus.QUEUED.value, now, task_id),
             )
         if not scheduler_active:
@@ -2089,6 +2187,73 @@ class TaskRunner:
             if skip_event is not None:
                 with self._lock:
                     self._step_skip_events.pop((item.task_id, step_id), None)
+
+    def _sync_download_source_metadata(
+        self,
+        task_id: str,
+        source: SourceRecord,
+        metadata: dict[str, object],
+    ) -> None:
+        platform = _text(metadata.get("platform_id"))
+        source_id = _text(metadata.get("source_id"))
+        if not platform or not source_id or platform != source.platform:
+            return
+        if source.source_id and source_id != source.source_id:
+            return
+
+        raw_title = metadata.get("title")
+        raw_description = metadata.get("description")
+        raw_author = metadata.get("author")
+        title = _safe_display_text(raw_title, max_length=512) if isinstance(raw_title, str) else ""
+        description = _safe_display_text(raw_description, max_length=5000) if isinstance(raw_description, str) else ""
+        author = _safe_display_text(raw_author, max_length=256) if isinstance(raw_author, str) else ""
+        title = title or None
+        description = description or None
+        author = author or None
+        published_at = _safe_published_at(metadata.get("published_at"))
+        if not any((title, description, author, published_at)):
+            return
+
+        # 作者：zhw；日期：2026-11-27 20:19:02。预下载元数据只按已核验的平台与作品身份写回，且保留已有人工信息。
+        with self.database.transaction(write=True) as connection:
+            row = connection.execute(
+                """SELECT assets.id, assets.platform, assets.source_id
+                   FROM tasks JOIN assets ON assets.id = tasks.asset_id
+                   WHERE tasks.id = ?""",
+                (task_id,),
+            ).fetchone()
+            if row is None:
+                return
+            asset_platform = str(row["platform"] or "")
+            asset_source_id = str(row["source_id"] or "")
+            if asset_platform.casefold() != platform.casefold():
+                return
+            if asset_source_id and asset_source_id != source_id:
+                return
+
+            safe_description_title = safe_title(description, max_length=512) if description else None
+            connection.execute(
+                """UPDATE assets SET
+                       title = CASE WHEN ? IS NOT NULL AND title = ? THEN ?
+                                    ELSE COALESCE(NULLIF(title, ''), ?) END,
+                       description = COALESCE(NULLIF(description, ''), ?),
+                       author = COALESCE(NULLIF(author, ''), ?),
+                       published_at = COALESCE(published_at, ?)
+                   WHERE id = ? AND lower(platform) = ?
+                     AND (source_id IS NULL OR source_id = '' OR source_id = ?)""",
+                (
+                    description,
+                    safe_description_title,
+                    title,
+                    title,
+                    description,
+                    author,
+                    published_at,
+                    str(row["id"]),
+                    platform.casefold(),
+                    source_id,
+                ),
+            )
 
     def _archive_download_result(self, task: TaskRecord, step: StepRecord, result, root: Path):
         video_path = Path(result.files.get("video", ""))
