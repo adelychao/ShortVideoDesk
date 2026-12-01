@@ -60,7 +60,7 @@ class DoubaoCliLoginController:
                 self._session = _LoginSession(
                     status="ready",
                     version=version,
-                    message="豆包 CLI 已登录，无需重复扫码。",
+                    message="豆包已登录，无需重复扫码。",
                 )
                 return self._snapshot_locked()
 
@@ -68,7 +68,7 @@ class DoubaoCliLoginController:
                 self._session = _LoginSession(
                     status="failed",
                     version=version,
-                    message=str(cli_status.get("message") or "豆包 CLI 当前不可用。"),
+                    message=str(cli_status.get("message") or "豆包当前不可用。"),
                 )
                 return self._snapshot_locked()
 
@@ -77,7 +77,7 @@ class DoubaoCliLoginController:
                 self._session = _LoginSession(
                     status="failed",
                     version=version,
-                    message="无法启动豆包 CLI，请检查本机安装后重试。",
+                    message="无法启动豆包，请检查本机安装后重试。",
                 )
                 return self._snapshot_locked()
 
@@ -104,7 +104,7 @@ class DoubaoCliLoginController:
                 self._session = _LoginSession(
                     status="failed",
                     version=version,
-                    message="无法启动豆包 CLI 登录，请检查本机安装后重试。",
+                    message="无法启动豆包登录，请检查本机安装后重试。",
                 )
                 return self._snapshot_locked()
 
@@ -234,7 +234,7 @@ class DoubaoCliLoginController:
             if log_path.stat().st_size > _MAX_LOG_BYTES:
                 with self._lock:
                     session.status = "failed"
-                    session.message = "豆包 CLI 登录输出异常，请稍后重试。"
+                    session.message = "豆包登录输出异常，请稍后重试。"
                     session.qr_png = None
                 if session.process is not None and session.process.poll() is None:
                     self._terminate_process(session.process)
@@ -272,7 +272,7 @@ class DoubaoCliLoginController:
             session.qr_png = None
             if status.get("status") == "ready":
                 session.status = "ready"
-                session.message = "豆包 CLI 登录成功。"
+                session.message = "豆包登录成功。"
             elif status.get("status") == "not_logged_in":
                 session.status = "failed"
                 session.message = "豆包尚未确认登录，请重新扫码。"

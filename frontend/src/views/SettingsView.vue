@@ -65,21 +65,21 @@ const router = useRouter()
 type SettingsTab = 'folders' | 'models' | 'asr' | 'agents' | 'images' | 'cleanup' | 'knowledge' | 'script-styles' | 'comments' | 'checks'
 const settingsGroups: Array<{ id: string; title: string; items: Array<{ id: SettingsTab; label: string; icon: typeof Cloudy }> }> = [
   {
-    id: 'ai',
-    title: 'AI 与转写',
-    items: [
-      { id: 'models', label: '云端模型', icon: Cloudy },
-      { id: 'asr', label: '语音转写', icon: Microphone },
-      { id: 'agents', label: '本机 AI 智能体', icon: Monitor },
-    ],
-  },
-  {
     id: 'storage',
     title: '存储与目录',
     items: [
       { id: 'folders', label: '目录与知识库', icon: Folder },
       { id: 'images', label: '图片保存目录', icon: Picture },
       { id: 'cleanup', label: '发布文件清理', icon: Delete },
+    ],
+  },
+  {
+    id: 'ai',
+    title: 'AI 与转写',
+    items: [
+      { id: 'models', label: '云端模型', icon: Cloudy },
+      { id: 'asr', label: '语音转写', icon: Microphone },
+      { id: 'agents', label: '本机 AI 智能体', icon: Monitor },
     ],
   },
   {
@@ -121,6 +121,7 @@ const directoryConflicts = ref<Array<{ code: string; message: string }>>([])
 const diagnosticsLoading = ref(false)
 const diagnosticsError = ref('')
 const loading = ref(true)
+const settingsLoadError = ref('')
 const saving = ref(false)
 const formError = ref('')
 const saveReminder = ref('')
@@ -466,27 +467,24 @@ function formatCheckedAt(value: string | null): string {
 
 async function loadSettings(): Promise<void> {
   loading.value = true
+  settingsLoadError.value = ''
   formError.value = ''
-  const [configResult, diagnosticResult] = await Promise.allSettled([
-    api.getConfig(),
-    api.getDiagnostics(),
-  ])
-  if (configResult.status === 'fulfilled') {
-    const hasProviderCatalog = applyProviderOptions(configResult.value.model_providers)
-    defaultKnowledgeCardPrompt.value = configResult.value.default_knowledge_card_prompt
-    applySettings(configResult.value.settings)
-    savedSettings.value = cloneSettings(configResult.value.settings)
+  try {
+    const config = await api.getConfig()
+    const hasProviderCatalog = applyProviderOptions(config.model_providers)
+    defaultKnowledgeCardPrompt.value = config.default_knowledge_card_prompt
+    applySettings(config.settings)
+    savedSettings.value = cloneSettings(config.settings)
     await nextTick()
-    directoryConflicts.value = configResult.value.directory_conflicts
+    directoryConflicts.value = config.directory_conflicts
     if (!hasProviderCatalog) {
       formError.value = '本机服务版本较旧，尚未提供模型服务商列表。请完全退出并重新启动工作台后重试。'
     }
-  } else {
-    formError.value = errorMessage(configResult.reason)
+  } catch (error) {
+    settingsLoadError.value = errorMessage(error)
+  } finally {
+    loading.value = false
   }
-  if (diagnosticResult.status === 'fulfilled') diagnostics.value = diagnosticResult.value
-  else diagnosticsError.value = errorMessage(diagnosticResult.reason)
-  loading.value = false
 }
 
 const saveSuccessMessages: Record<SettingsTab, string> = {
@@ -562,6 +560,7 @@ watch(activeTab, (tab) => {
 
 onMounted(() => {
   void loadSettings()
+  void loadDiagnostics()
   void loadModelProfiles()
   void overview.loadOverview()
 })
@@ -570,8 +569,7 @@ onMounted(() => {
 <template>
   <el-config-provider :locale="zhCn">
     <div class="settings-view">
-      <p v-if="loading" class="panel panel-pad" role="status">正在读取本机设置…</p>
-      <div v-else class="settings-layout">
+      <div class="settings-layout">
         <nav class="settings-nav" aria-label="设置分组菜单">
           <el-menu
             :key="activeTab"
@@ -608,14 +606,20 @@ onMounted(() => {
             </div>
           </header>
 
-          <el-alert
-            v-if="!providerCatalogAvailable"
-            class="settings-version-alert"
-            type="warning"
-            :closable="false"
-            show-icon
-            role="alert"
-          >当前前端与本机服务版本不一致。页面已避免崩溃，但模型服务商选择不可用；请完全退出并重新启动工作台。</el-alert>
+          <p v-if="loading" class="panel panel-pad" role="status">正在读取本机设置…</p>
+          <section v-else-if="settingsLoadError" class="panel panel-pad" role="alert" aria-label="无法读取本机设置">
+            <p>无法读取本机设置：{{ settingsLoadError }}</p>
+            <el-button type="primary" @click="loadSettings">重试读取</el-button>
+          </section>
+          <template v-else>
+            <el-alert
+              v-if="!providerCatalogAvailable"
+              class="settings-version-alert"
+              type="warning"
+              :closable="false"
+              show-icon
+              role="alert"
+            >当前前端与本机服务版本不一致。页面已避免崩溃，但模型服务商选择不可用；请完全退出并重新启动工作台。</el-alert>
 
           <!-- 目录与知识库 -->
           <div v-if="activeTab === 'folders'" class="settings-grid settings-single-column"><div class="stack">
@@ -1000,6 +1004,7 @@ onMounted(() => {
               <p v-else class="helper">暂无平台实测记录。</p>
             </section>
           </div>
+          </template>
         </div>
       </div>
     </div>
@@ -1042,7 +1047,15 @@ onMounted(() => {
 
 /* —— 分组侧栏布局（设计稿 32 方案 A）—— */
 .settings-layout { display: grid; grid-template-columns: minmax(180px, 224px) minmax(0, 1fr); gap: 20px; align-items: start; }
-.settings-nav { min-width: 0; }
+.settings-nav {
+  min-width: 0;
+  position: sticky;
+  top: calc(48px + 35px + 16px);
+  align-self: start;
+  max-height: calc(100dvh - 48px - 35px - 32px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
 .settings-view :deep(.settings-menu) { border-right: 0; background: transparent; }
 .settings-view :deep(.settings-menu-group) { padding-bottom: 10px; }
 .settings-view :deep(.settings-menu-group + .settings-menu-group) { padding-top: 8px; border-top: 1px solid var(--line); }

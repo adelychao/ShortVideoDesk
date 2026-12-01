@@ -12,6 +12,7 @@ from .base import CommentAdapterError, normalize_record
 
 
 _USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/155.0.0.0 Safari/537.36"
+_REPLY_MAX_PAGES_PER_ROOT = 100
 
 
 class BilibiliCommentAdapter:
@@ -20,10 +21,12 @@ class BilibiliCommentAdapter:
         *,
         cookies: list[dict[str, object]] | None = None,
         authenticated: bool = False,
+        include_replies: bool = False,
     ) -> None:
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": _USER_AGENT, "Referer": "https://www.bilibili.com/"})
         self._authenticated = authenticated
+        self._include_replies = include_replies
         for cookie in cookies or []:
             name, value, domain = cookie.get("name"), cookie.get("value"), cookie.get("domain")
             if not all(isinstance(item, str) and item for item in (name, value, domain)):
@@ -43,6 +46,12 @@ class BilibiliCommentAdapter:
 
     def close(self) -> None:
         self.session.close()
+
+    def _add_reply_warning(self, reason: str) -> None:
+        if self._reply_warning is None:
+            self._reply_warning = reason
+        elif reason not in self._reply_warning:
+            self._reply_warning += f"；{reason}"
 
     def _json(self, url: str, params: dict[str, object]) -> dict[str, object]:
         try:
@@ -119,7 +128,7 @@ class BilibiliCommentAdapter:
     def _replies(self, aid: int, root: dict[str, object]) -> list:
         count = root.get("rcount")
         root_id = root.get("rpid")
-        if not isinstance(count, int) or count <= 0 or not isinstance(root_id, int):
+        if type(count) is not int or count <= 0 or not isinstance(root_id, int):
             return []
         children = []
         page_no = 1
@@ -130,7 +139,7 @@ class BilibiliCommentAdapter:
                     {"type": 1, "oid": aid, "root": root_id, "pn": page_no, "ps": 20},
                 )
             except CommentAdapterError:
-                self._reply_warning = "部分楼中楼受到平台限制；已保留可访问的主评论和此前采集内容"
+                self._add_reply_warning("部分楼中楼受到平台限制；已保留可访问的主评论和此前采集内容")
                 break
             data = payload.get("data")
             if not isinstance(data, dict):
@@ -141,7 +150,17 @@ class BilibiliCommentAdapter:
                 break
             if not data.get("replies"):
                 break
+            if page_no >= _REPLY_MAX_PAGES_PER_ROOT:
+                self._add_reply_warning(
+                    f"单条主评论的楼中楼超过安全分页上限（{_REPLY_MAX_PAGES_PER_ROOT} 页），"
+                    "已停止该分支采集并保留此前内容"
+                )
+                break
             page_no += 1
+        if type(count) is int and len(children) < count:
+            self._add_reply_warning(
+                f"平台记录该主评论有 {count} 条回复，但本次仅取得 {len(children)} 条"
+            )
         return children
 
     def fetch_page(self, source: SourceRecord, cursor: str | None):
@@ -166,6 +185,10 @@ class BilibiliCommentAdapter:
         if not isinstance(roots, list):
             roots = []
         comments = self._records(roots)
+        if self._include_replies:
+            for root in roots:
+                if isinstance(root, dict):
+                    comments.extend(self._replies(aid, root))
         cursor_data = data.get("cursor")
         is_end = cursor_data.get("is_end") if isinstance(cursor_data, dict) else None
         if is_end is True or not roots:

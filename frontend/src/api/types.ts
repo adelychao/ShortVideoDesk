@@ -72,6 +72,7 @@ export interface CreateTaskRequest {
   scriptStyleIds?: string[]
   allowFirstFrame: boolean
   commentSortOrder?: 'likes_desc' | 'time_desc' | 'time_asc'
+  includeCommentReplies?: boolean
   commentAnalysisOptions?: CommentAnalysisOptions
   consents: StepConsent[]
   transcriptionMode?: 'cloud' | 'local'
@@ -157,8 +158,6 @@ export interface UploadReceipt {
 
 export interface CollectionMediaSelectResult {
   source: UploadReceipt | null
-  overLimit?: boolean
-  sizeBytes?: number
 }
 
 export interface WorkbenchHealth {
@@ -683,7 +682,6 @@ export interface VideoPublishDraft {
 export interface VideoPublishDraftDetail extends VideoPublishDraft {
   media_extension: string
   media_sha256: string
-  confirmed_over_limit: boolean
   form: VideoPublishDraftForm
   covers: Record<string, VideoPublishDraftCover>
 }
@@ -817,6 +815,15 @@ export interface VideoPublishTarget {
     xhs_location_address?: string
     allow_download?: boolean
     collection_name?: string
+    kuaishou_creator_service_type?: string
+    kuaishou_creator_service_association?: string
+    kuaishou_author_statement?: string
+    kuaishou_location_region?: string
+    kuaishou_location_address?: string
+    kuaishou_allow_co_shot?: boolean
+    kuaishou_allow_download?: boolean
+    kuaishou_show_same_city?: boolean
+    kuaishou_visibility?: 'public' | 'friends' | 'private'
     short_title?: string
     save_as_draft?: boolean
     declare_original?: boolean
@@ -934,6 +941,15 @@ export interface CreateVideoPublishBatchRequest {
       xhs_location_id?: string
       xhs_location_address?: string
       allow_download?: boolean
+      kuaishou_creator_service_type?: string
+      kuaishou_creator_service_association?: string
+      kuaishou_author_statement?: string
+      kuaishou_location_region?: string
+      kuaishou_location_address?: string
+      kuaishou_allow_co_shot?: boolean
+      kuaishou_allow_download?: boolean
+      kuaishou_show_same_city?: boolean
+      kuaishou_visibility?: 'public' | 'friends' | 'private'
       cover_upload_id?: string
       cover_portrait_upload_id?: string
       cover_landscape_upload_id?: string
@@ -1010,6 +1026,7 @@ export interface CommentItem {
 export interface CommentCollectionState {
   status: string
   sort_order: 'likes_desc' | 'time_desc' | 'time_asc'
+  include_replies: boolean
   page_count: number
   collected_count: number
   missing_like_count: number
@@ -1088,6 +1105,7 @@ export interface CommentInsights {
 export interface TaskDetail {
   task: TaskRecord
   asset: AssetRecord
+  comment_state: CommentCollectionState | null
   main_workflow_timing?: {
     running_since: string | null
     elapsed_seconds: number | null

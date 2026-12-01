@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onActivated, onMounted, ref, watch } from 'vue'
 import { RouterLink, useRouter } from 'vue-router'
-import { ElButton, ElCheckbox, ElDialog, ElOption, ElSelect } from 'element-plus'
+import { ElButton, ElCheckbox, ElDialog, ElOption, ElSelect, ElSwitch } from 'element-plus'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/checkbox/style/css'
 import 'element-plus/es/components/dialog/style/css'
 import 'element-plus/es/components/select/style/css'
+import 'element-plus/es/components/switch/style/css'
 import { ApiError, api } from '../api/client'
 import doubaoLogo from '../assets/doubao-logo.jpg'
 import PlatformLogo from '../components/PlatformLogo.vue'
@@ -45,6 +46,7 @@ const scriptStyleTemplates = ref<ScriptStyleTemplate[]>([])
 const scriptStyleTemplatesLoading = ref(false)
 const scriptStyleTemplatesError = ref('')
 const commentSortOrder = ref<'likes_desc' | 'time_desc' | 'time_asc'>('likes_desc')
+const includeCommentReplies = ref(false)
 const commentAnalysisOptions = ref(defaultCommentAnalysisOptions())
 const commentSettingsReady = ref(false)
 const commentSettingsError = ref('')
@@ -124,6 +126,11 @@ let modelCapabilityRequest = 0
 const textAiExecution = ref<KnowledgeCardExecution>('cloud_api')
 const hasSelectedTextAiSteps = computed(() => selectedSteps.value.some((step) => ['analyze_comments', 'knowledge_cards', 'generate_scripts'].includes(step)))
 const localDoubaoStatus = ref<LocalDoubaoStatus | null>(null)
+const localDoubaoStatusMessage = computed(() => {
+  const status = localDoubaoStatus.value
+  if (!status) return ''
+  return status.message.replace(/\s+CLI\b/g, '')
+})
 const localDoubaoStatusLoading = ref(false)
 const localDoubaoStatusError = ref('')
 let localDoubaoStatusRequest = 0
@@ -459,6 +466,7 @@ function resetCollectionForm(): void {
   selectedSteps.value = ['download']
   scriptStyleIds.value = []
   commentSortOrder.value = 'likes_desc'
+  includeCommentReplies.value = false
   allowFirstFrame.value = true
   uploadReceipt.value = null
   uploadBusy.value = false
@@ -559,9 +567,9 @@ async function submitTask(): Promise<void> {
 
   if (hasSelectedTextAiSteps.value && textAiExecution.value === 'doubao_cli') {
     if (localDoubaoStatusLoading.value) {
-      taskError.value = '正在检测豆包 CLI 状态，请稍后再创建任务。'
+      taskError.value = '正在检测豆包状态，请稍后再创建任务。'
     } else if (!localDoubaoStatus.value) {
-      taskError.value = '尚未取得豆包 CLI 状态，请刷新检测后再创建任务。'
+      taskError.value = '尚未取得豆包状态，请刷新检测后再创建任务。'
     } else if (localDoubaoStatus.value.status !== 'ready') {
       taskError.value = localDoubaoStatus.value.message
     }
@@ -664,6 +672,7 @@ async function submitTask(): Promise<void> {
       scriptStyleIds: selectedSteps.value.includes('generate_scripts') ? scriptStyleIds.value : [],
       allowFirstFrame: allowFirstFrame.value,
       commentSortOrder: commentSortOrder.value,
+      includeCommentReplies: includeCommentReplies.value,
       commentAnalysisOptions: selectedSteps.value.includes('analyze_comments') ? { ...commentAnalysisOptions.value } : undefined,
       consents: createConsents(),
       transcriptionMode: transcriptionMode.value,
@@ -869,55 +878,61 @@ onActivated(() => {
             :script-style-templates-error="scriptStyleTemplatesError"
             @settings="openStepSettings"
           />
-          <section class="task-model-profile-panel knowledge-card-execution-panel" aria-labelledby="text-ai-execution-title">
+          <section v-if="hasSelectedTextAiSteps" class="task-model-profile-panel knowledge-card-execution-panel" aria-labelledby="text-ai-execution-title">
             <h3 id="text-ai-execution-title" class="form-label text-ai-execution-heading">文本 AI 执行方式</h3>
             <div class="text-ai-execution-options" role="radiogroup" aria-labelledby="text-ai-execution-title">
-              <label class="text-ai-execution-card" :class="{ 'is-selected': textAiExecution === 'cloud_api' }">
-                <input v-model="textAiExecution" type="radio" name="text-ai-execution" value="cloud_api">
-                <span class="text-ai-execution-copy">
-                  <strong>云端模型 API</strong>
-                  <span class="text-ai-execution-description">通过云端 API 处理所选文本 AI 步骤</span>
-                </span>
-              </label>
-              <label class="text-ai-execution-card" :class="{ 'is-selected': textAiExecution === 'doubao_cli' }">
-                <input v-model="textAiExecution" type="radio" name="text-ai-execution" value="doubao_cli">
-                <span class="text-ai-execution-copy">
-                  <span class="text-ai-execution-title">
-                    <img :src="doubaoLogo" class="text-ai-execution-logo" alt="" aria-hidden="true">
-                    <strong>豆包 CLI</strong>
+              <div class="text-ai-execution-card" :class="{ 'is-selected': textAiExecution === 'cloud_api' }" @click="textAiExecution = 'cloud_api'">
+                <label class="text-ai-execution-choice">
+                  <input v-model="textAiExecution" type="radio" name="text-ai-execution" value="cloud_api">
+                  <span class="text-ai-execution-copy">
+                    <strong>云端模型 API</strong>
+                    <span class="text-ai-execution-description">通过云端 API 处理所选文本 AI 步骤</span>
                   </span>
-                </span>
-              </label>
+                </label>
+              </div>
+              <div class="text-ai-execution-card" :class="{ 'is-selected': textAiExecution === 'doubao_cli' }" @click="textAiExecution = 'doubao_cli'">
+                <label class="text-ai-execution-choice">
+                  <input v-model="textAiExecution" type="radio" name="text-ai-execution" value="doubao_cli">
+                  <span class="text-ai-execution-copy">
+                    <span class="text-ai-execution-title">
+                      <img :src="doubaoLogo" class="text-ai-execution-logo" alt="" aria-hidden="true">
+                      <strong>豆包</strong>
+                    </span>
+                  </span>
+                </label>
+                <div class="doubao-cli-status" :class="{ 'is-ready': localDoubaoStatus?.status === 'ready' }" role="status" aria-live="polite">
+                  <span :title="localDoubaoStatusMessage || localDoubaoStatusError || '尚未检测豆包。'">{{ localDoubaoStatusLoading ? '正在检测本机豆包…' : localDoubaoStatusError || localDoubaoStatusMessage || '尚未检测豆包。' }}</span>
+                  <button class="text-button" type="button" :disabled="localDoubaoStatusLoading" @click.stop="refreshLocalDoubaoStatus">{{ localDoubaoStatusLoading ? '检测中…' : '检测' }}</button>
+                </div>
+              </div>
             </div>
-            <template v-if="textAiExecution === 'doubao_cli'">
-              <div class="info-box doubao-cli-status" :class="{ 'is-ready': localDoubaoStatus?.status === 'ready' }" role="status" aria-live="polite">
-                <span>{{ localDoubaoStatusLoading ? '正在检测本机豆包 CLI…' : localDoubaoStatusError || localDoubaoStatus?.message || '尚未检测豆包 CLI。' }}</span>
-                <button class="text-button" type="button" :disabled="localDoubaoStatusLoading" @click="refreshLocalDoubaoStatus">{{ localDoubaoStatusLoading ? '检测中…' : '刷新检测' }}</button>
-              </div>
-              <p v-if="localDoubaoStatus?.status === 'not_installed'" class="helper">在本机安装官方 CLI 后重试：<code>npm install -g @bytedance/doubao-cli</code></p>
-              <p v-else-if="localDoubaoStatus?.status === 'unsupported'" class="helper">请更新官方 CLI，然后点击“刷新检测”。</p>
-              <p v-else-if="localDoubaoStatus?.status === 'not_logged_in'" class="helper">点击下方“开始扫码登录”，再使用豆包 App 扫码确认。</p>
-              <p v-else-if="localDoubaoStatus?.status === 'login_unknown'" class="helper">暂时无法确认登录状态；可以尝试在工作台发起扫码登录，完成后会自动复查。</p>
-              <p v-else-if="localDoubaoStatusError" class="helper">状态检测请求失败，请刷新检测；豆包 CLI 任务依赖本机后端进程可访问当前用户的 CLI 登录状态。</p>
-              <div v-if="localDoubaoStatus?.status === 'not_logged_in' || localDoubaoStatus?.status === 'login_unknown'" class="doubao-login-controls">
-                <button v-if="localDoubaoLoginState && isLocalDoubaoLoginActive(localDoubaoLoginState.status)" class="text-button" type="button" :disabled="localDoubaoLoginBusy" @click="cancelLocalDoubaoLogin">{{ localDoubaoLoginBusy ? '正在取消…' : '取消登录' }}</button>
-                <button v-else class="text-button" type="button" :disabled="localDoubaoLoginBusy || localDoubaoStatusLoading" @click="startLocalDoubaoLogin">{{ localDoubaoLoginBusy ? '正在启动…' : localDoubaoLoginState?.status === 'failed' || localDoubaoLoginState?.status === 'timed_out' ? '重新扫码登录' : localDoubaoStatus?.status === 'login_unknown' ? '尝试扫码登录' : '开始扫码登录' }}</button>
-              </div>
-              <div v-if="localDoubaoLoginState && isLocalDoubaoLoginActive(localDoubaoLoginState.status)" class="doubao-login-panel" role="status" aria-live="polite">
-                <div class="doubao-login-qr-frame">
-                  <img v-if="localDoubaoLoginState.qr_available && !localDoubaoQrFailed" :key="localDoubaoQrRefreshKey" :src="api.localDoubaoLoginQrUrl(localDoubaoQrRefreshKey)" alt="豆包 CLI 登录二维码" @load="localDoubaoQrFailed = false" @error="localDoubaoQrFailed = true" />
-                  <span v-else>{{ localDoubaoLoginState.qr_available ? '二维码暂时无法读取' : '正在生成二维码…' }}</span>
+            <template v-if="hasSelectedTextAiSteps && textAiExecution === 'doubao_cli'">
+              <div class="doubao-cli-details">
+                <p v-if="localDoubaoStatus?.status === 'not_installed'" class="helper">在本机安装豆包后重试：<code>npm install -g @bytedance/doubao-cli</code></p>
+                <p v-else-if="localDoubaoStatus?.status === 'unsupported'" class="helper">请更新豆包，然后点击“检测”。</p>
+                <p v-else-if="localDoubaoStatus?.status === 'not_logged_in'" class="helper">点击下方“开始扫码登录”，再使用豆包 App 扫码确认。</p>
+                <p v-else-if="localDoubaoStatus?.status === 'login_unknown'" class="helper">暂时无法确认登录状态；可以尝试在工作台发起扫码登录，完成后会自动复查。</p>
+                <p v-else-if="localDoubaoStatusError" class="helper">状态检测请求失败，请点击“检测”；豆包任务依赖本机后端进程可访问当前用户的豆包登录状态。</p>
+                <div v-if="localDoubaoStatus?.status === 'not_logged_in' || localDoubaoStatus?.status === 'login_unknown'" class="doubao-login-controls">
+                  <button v-if="localDoubaoLoginState && isLocalDoubaoLoginActive(localDoubaoLoginState.status)" class="text-button" type="button" :disabled="localDoubaoLoginBusy" @click="cancelLocalDoubaoLogin">{{ localDoubaoLoginBusy ? '正在取消…' : '取消登录' }}</button>
+                  <button v-else class="text-button" type="button" :disabled="localDoubaoLoginBusy || localDoubaoStatusLoading" @click="startLocalDoubaoLogin">{{ localDoubaoLoginBusy ? '正在启动…' : localDoubaoLoginState?.status === 'failed' || localDoubaoLoginState?.status === 'timed_out' ? '重新扫码登录' : localDoubaoStatus?.status === 'login_unknown' ? '尝试扫码登录' : '开始扫码登录' }}</button>
                 </div>
-                <div class="doubao-login-copy">
-                  <strong>{{ localDoubaoLoginState.message }}</strong>
-                  <p>打开手机豆包 App 扫码并确认。登录成功后，工作台会自动更新状态。</p>
+                <div v-if="localDoubaoLoginState && isLocalDoubaoLoginActive(localDoubaoLoginState.status)" class="doubao-login-panel" role="status" aria-live="polite">
+                  <div class="doubao-login-qr-frame">
+                    <img v-if="localDoubaoLoginState.qr_available && !localDoubaoQrFailed" :key="localDoubaoQrRefreshKey" :src="api.localDoubaoLoginQrUrl(localDoubaoQrRefreshKey)" alt="豆包登录二维码" @load="localDoubaoQrFailed = false" @error="localDoubaoQrFailed = true" />
+                    <span v-else>{{ localDoubaoLoginState.qr_available ? '二维码暂时无法读取' : '正在生成二维码…' }}</span>
+                  </div>
+                  <div class="doubao-login-copy">
+                    <strong>{{ localDoubaoLoginState.message }}</strong>
+                    <p>打开手机豆包 App 扫码并确认。登录成功后，工作台会自动更新状态。</p>
+                  </div>
                 </div>
+                <p v-else-if="localDoubaoLoginState && ['failed', 'cancelled', 'timed_out'].includes(localDoubaoLoginState.status) && localDoubaoLoginState.message" class="required-field-error" role="alert">{{ localDoubaoLoginState.message }}</p>
               </div>
-              <p v-else-if="localDoubaoLoginState && ['failed', 'cancelled', 'timed_out'].includes(localDoubaoLoginState.status) && localDoubaoLoginState.message" class="required-field-error" role="alert">{{ localDoubaoLoginState.message }}</p>
             </template>
           </section>
           <div v-if="selectedSteps.includes('analyze_comments')" class="info-box" role="note">
-            <span v-if="commentSettingsReady && textAiExecution === 'doubao_cli'">评论筛选使用全局候选数量与分批设置（每批最多 {{ commentAnalysisOptions.batch_size }} 条）；豆包 CLI 模式不限制金额或 Token 预算，用量和费用未知。</span>
+            <span v-if="commentSettingsReady && textAiExecution === 'doubao_cli'">评论筛选使用全局候选数量与分批设置（每批最多 {{ commentAnalysisOptions.batch_size }} 条）；豆包模式不限制金额或 Token 预算，用量和费用未知。</span>
             <span v-else-if="commentSettingsReady">评论分析使用全局设置：{{ commentAnalysisOptions.mode === 'economy' ? '经济模式' : '全量模式' }}，每批最多 {{ commentAnalysisOptions.batch_size }} 条，预算 {{ commentAnalysisOptions.budget_cny }} 元 / {{ commentAnalysisOptions.token_budget }} Token。请核对模型及单价。</span>
             <span v-else>{{ commentSettingsError || '正在读取评论分析设置…' }}</span>
             <button v-if="commentSettingsError" class="text-button" type="button" @click="loadCommentSettings">重试读取</button>
@@ -933,11 +948,6 @@ onActivated(() => {
           </div>
 
           <div v-if="taskError" class="info-box form-error" role="alert">{{ taskError }}</div>
-          <div v-if="taskSuccess" class="info-box task-success" role="status" aria-live="polite">
-            <span>{{ taskSuccess.task.source.kind === 'file' ? '导入任务' : taskSuccess.task.steps.some((step) => step.kind === 'comments') ? '下载与评论任务' : '下载任务' }}已提交，当前状态：{{ taskSuccess.task.status }}。</span>
-            <code>任务 ID：{{ taskSuccess.task.id }}</code>
-          </div>
-
           <section v-if="requiresCloudModel" class="task-model-profile-panel" aria-labelledby="task-model-profile-title">
             <div class="task-model-profile-choice">
               <label id="task-model-profile-title" class="form-label" for="task-model-profile-select"><span class="required-marker" aria-hidden="true">*</span>本次云端模型配置</label>
@@ -973,7 +983,18 @@ onActivated(() => {
     </form>
     <el-dialog v-model="settingsDialogVisible" class="step-dialog" :title="settingsDialogTitle" width="min(650px, calc(100% - 32px))" :close-on-click-modal="false">
       <template v-if="activeSettings === 'download'"><p>视频下载到本机归档目录；无封面时可选择生成首帧预览。</p><el-checkbox v-model="allowFirstFrame">无封面时生成首帧预览</el-checkbox></template>
-      <template v-else-if="activeSettings === 'comments'"><label class="form-label comment-sort-choice">评论排序<el-select :model-value="commentSortOrder" class="select-field" @update:model-value="setCommentSortOrder"><el-option value="likes_desc" label="点赞从高到低" /><el-option value="time_desc" label="时间从新到旧" /><el-option value="time_asc" label="时间从旧到新" /></el-select></label><p>默认只获取公开主评论，不获取楼中楼回复；排序仅作用于本次实际获取的评论。</p></template>
+      <template v-else-if="activeSettings === 'comments'">
+        <label class="form-label comment-sort-choice">评论排序<el-select :model-value="commentSortOrder" class="select-field" @update:model-value="setCommentSortOrder"><el-option value="likes_desc" label="点赞从高到低" /><el-option value="time_desc" label="时间从新到旧" /><el-option value="time_asc" label="时间从旧到新" /></el-select></label>
+        <div class="comment-replies-choice">
+          <span id="include-comment-replies-label" class="form-label">采集楼中楼回复</span>
+          <el-switch v-model="includeCommentReplies" aria-labelledby="include-comment-replies-label" active-text="开启" inactive-text="关闭" />
+        </div>
+        <div v-if="includeCommentReplies" class="comment-replies-warning" role="status">
+          <strong>采集风险提示</strong>
+          <p>开启后，系统会对有回复的主评论额外请求回复分页，评论较多时会增加请求次数和耗时。平台可能出现访问限制、验证或回复不可见，已保存的内容会保留；楼中楼未能完整获取时，步骤会标记为“部分完成”。</p>
+        </div>
+        <p>默认只获取公开主评论；排序仅作用于本次实际获取的评论。</p>
+      </template>
       <template v-else-if="activeSettings === 'transcribe'">
         <section class="transcribe-settings" aria-labelledby="transcribe-settings-title">
           <h3 id="transcribe-settings-title">语音转写方式</h3>
@@ -1075,8 +1096,9 @@ onActivated(() => {
 .task-model-profile-summary small { color: var(--text-tertiary); font-size: var(--fs-caption); }
 .task-model-profile-summary strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-body-sm); }
 .text-ai-execution-heading { margin: 0; }
-.text-ai-execution-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; min-width: 0; }
-.text-ai-execution-card { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; gap: 7px 10px; min-width: 0; min-height: 72px; padding: 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); cursor: pointer; transition: border-color .16s ease, background-color .16s ease; }
+.text-ai-execution-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: start; gap: 8px; min-width: 0; }
+.text-ai-execution-card { display: grid; align-content: start; gap: 10px; width: 100%; height: 112px; min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 7px; background: var(--paper); cursor: pointer; transition: border-color .16s ease, background-color .16s ease; }
+.text-ai-execution-choice { display: grid; grid-template-columns: 16px minmax(0, 1fr); align-items: start; gap: 7px 10px; min-width: 0; cursor: pointer; }
 .text-ai-execution-card:hover { border-color: var(--pine); }
 .text-ai-execution-card.is-selected { border-color: var(--pine); background: var(--pine-soft); }
 .text-ai-execution-card:has(input:focus-visible) { outline: 2px solid var(--pine); outline-offset: 1px; }
@@ -1087,9 +1109,11 @@ onActivated(() => {
 .text-ai-execution-title { display: flex; align-items: center; gap: 8px; min-width: 0; }
 .text-ai-execution-logo { display: block; width: 40px; height: 40px; flex: 0 0 auto; object-fit: contain; }
 .doubao-cli-status { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-width: 0; margin: 0; }
-.doubao-cli-status > span { min-width: 0; overflow-wrap: anywhere; }
-.doubao-cli-status.is-ready { color: var(--success); background: var(--success-soft); }
+.doubao-cli-status > span { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.doubao-cli-status.is-ready { color: var(--success); }
 .doubao-cli-status .text-button { flex: 0 0 auto; }
+.doubao-cli-details { display: grid; gap: 8px; min-width: 0; }
+.doubao-cli-details > .helper { margin: 0; }
 .doubao-login-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; }
 .doubao-login-controls .text-button { min-height: 32px; }
 .doubao-login-panel { display: grid; grid-template-columns: minmax(112px, 144px) minmax(0, 1fr); align-items: center; gap: 12px; min-width: 0; padding: 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--surface-hover); }
@@ -1126,4 +1150,8 @@ onActivated(() => {
 
 .local-import-panel { display: grid; gap: 12px; }
 .comment-sort-choice { display: grid; gap: .45rem; max-width: 18rem; margin-top: .75rem; }
+.comment-replies-choice { display: flex; align-items: center; justify-content: space-between; gap: 12px; max-width: 28rem; margin-top: 18px; }
+.comment-replies-warning { max-width: 40rem; margin-top: 12px; padding: 10px 12px; border: 1px solid var(--warning); border-radius: 6px; background: var(--warning-soft); color: var(--text-primary); font-size: var(--fs-body-sm); line-height: var(--lh-base); }
+.comment-replies-warning strong { display: block; margin-bottom: 4px; color: var(--warning); font-weight: var(--fw-semibold); }
+.comment-replies-warning p { margin: 0 !important; color: var(--text-secondary) !important; }
 </style>

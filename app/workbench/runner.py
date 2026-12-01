@@ -239,7 +239,6 @@ class _ImportStepHandler:
             receipt.path,
             context.archive_root,
             context.task.id,
-            confirm_over_limit=receipt.confirmed_over_limit,
             database=self.runner.database,
             progress_callback=progress,
             cancel_check=cancel_check,
@@ -430,6 +429,7 @@ class TaskRunner:
         allow_first_frame: bool = False,
         step_kinds: list[StepKind] | None = None,
         comment_sort_order: str = "likes_desc",
+        include_comment_replies: bool = False,
         knowledge_card_execution: str = "cloud_api",
         knowledge_card_cli_authorized: bool = False,
         text_ai_execution_scope: str = "knowledge_cards",
@@ -466,6 +466,8 @@ class TaskRunner:
             raise ValueError("text analysis requires transcription")
         if comment_sort_order not in {"likes_desc", "time_desc", "time_asc"}:
             raise ValueError("comment sort order is invalid")
+        if not isinstance(include_comment_replies, bool):
+            raise ValueError("include comment replies must be a boolean")
         steps = _new_task_steps(selected)
         asset, task = self.repository.create_task(
             source,
@@ -478,9 +480,9 @@ class TaskRunner:
             with self.database.transaction(write=True) as connection:
                 connection.execute(
                     """INSERT OR IGNORE INTO comment_collection_state (
-                           task_id, asset_id, sort_order, status, updated_at
-                       ) VALUES (?, ?, ?, 'queued', ?)""",
-                    (task.id, asset.id, comment_sort_order, _utc_now_iso()),
+                           task_id, asset_id, sort_order, include_replies, status, updated_at
+                       ) VALUES (?, ?, ?, ?, 'queued', ?)""",
+                    (task.id, asset.id, comment_sort_order, int(include_comment_replies), _utc_now_iso()),
                 )
         return asset, task
 
@@ -745,7 +747,7 @@ class TaskRunner:
                 from .providers import doubao_cli
                 cli_status = doubao_cli.get_doubao_cli_status()
                 if cli_status.get("status") != "ready":
-                    raise RunnerError("doubao_not_logged_in", str(cli_status.get("message") or "豆包 CLI 当前不可用。"), status_code=409)
+                    raise RunnerError("doubao_not_logged_in", str(cli_status.get("message") or "豆包当前不可用。"), status_code=409)
                 provider_id = DOUBAO_CLI
                 try:
                     model_id = doubao_cli.resolve_model_id(
@@ -916,7 +918,7 @@ class TaskRunner:
                 from .providers import doubao_cli
                 cli_status = doubao_cli.get_doubao_cli_status()
                 if cli_status.get("status") != "ready":
-                    raise RunnerError("doubao_not_logged_in", str(cli_status.get("message") or "豆包 CLI 当前不可用。"), status_code=409)
+                    raise RunnerError("doubao_not_logged_in", str(cli_status.get("message") or "豆包当前不可用。"), status_code=409)
                 provider_id = DOUBAO_CLI
                 try:
                     model_id = doubao_cli.resolve_model_id(
@@ -1023,6 +1025,7 @@ class TaskRunner:
         ocr_action: str | None = None,
         transcription_consent: tuple[str, str] | None = None,
         download_quality: str | None = None,
+        continue_comment_analysis: bool = True,
     ) -> None:
         self.start()
         task = self.repository.get_task(task_id)
@@ -1064,7 +1067,10 @@ class TaskRunner:
                 TaskStatus.RUNNING.value,
             }:
                 if latest_step.kind is StepKind.COMMENTS and task_id in self._queued_ids:
-                    self._retry_active_comment_step(task_id, step_id, source_text, callback)
+                    self._retry_active_comment_step(
+                        task_id, step_id, source_text, callback,
+                        continue_comment_analysis=continue_comment_analysis,
+                    )
                     return
                 raise RunnerError("task_active", "任务仍在队列或执行中，暂时不能重试。")
             from .local_ocr import get_task_options as get_ocr_options
@@ -1145,7 +1151,7 @@ class TaskRunner:
                                WHERE id = ? AND task_id = ? AND step_kind = 'transcribe'""",
                             (provider_id, model_id, now, str(prior_consent["id"]), task_id),
                         )
-                if latest_step.kind is StepKind.COMMENTS:
+                if latest_step.kind is StepKind.COMMENTS and continue_comment_analysis:
                     consent = connection.execute(
                         """SELECT artifact_ids_json, authorized FROM consents
                            WHERE task_id = ? AND step_kind = 'analyze_comments'
@@ -1185,7 +1191,13 @@ class TaskRunner:
         self._emit(callback, status="queued", message="等待重试")
 
     def _retry_active_comment_step(
-        self, task_id: str, step_id: str, source_text: str, callback: EventCallback | None
+        self,
+        task_id: str,
+        step_id: str,
+        source_text: str,
+        callback: EventCallback | None,
+        *,
+        continue_comment_analysis: bool = True,
     ) -> None:
         """Queue a comment retry into the current scheduler without stopping peer steps."""
         latest = self.repository.get_task(task_id)
@@ -1209,24 +1221,25 @@ class TaskRunner:
                    WHERE task_id = ? AND id = ? AND status IN ('failed','interrupted','blocked','cancelled','partial')""",
                 ("用户已请求重试评论；等待可用工作线程", task_id, step_id),
             )
-            consent = connection.execute(
-                """SELECT artifact_ids_json, authorized FROM consents
-                   WHERE task_id = ? AND step_kind = 'analyze_comments'
-                   ORDER BY authorized_at DESC, rowid DESC LIMIT 1""", (task_id,)
-            ).fetchone()
-            try:
-                scope = json.loads(consent["artifact_ids_json"]) if consent else None
-            except (TypeError, json.JSONDecodeError):
-                scope = None
-            if consent is not None and bool(consent["authorized"]) and scope == []:
-                connection.execute(
-                    """UPDATE task_steps SET status = 'queued', progress = NULL, message = ?,
-                           error_code = NULL, started_at = NULL, finished_at = NULL
-                       WHERE task_id = ? AND kind = 'analyze_comments'
-                         AND error_code = 'comments_analysis_stale'
-                         AND NOT EXISTS (SELECT 1 FROM model_runs WHERE model_runs.step_id = task_steps.id)""",
-                    ("等待评论采集后继续筛选", task_id),
-                )
+            if continue_comment_analysis:
+                consent = connection.execute(
+                    """SELECT artifact_ids_json, authorized FROM consents
+                       WHERE task_id = ? AND step_kind = 'analyze_comments'
+                       ORDER BY authorized_at DESC, rowid DESC LIMIT 1""", (task_id,)
+                ).fetchone()
+                try:
+                    scope = json.loads(consent["artifact_ids_json"]) if consent else None
+                except (TypeError, json.JSONDecodeError):
+                    scope = None
+                if consent is not None and bool(consent["authorized"]) and scope == []:
+                    connection.execute(
+                        """UPDATE task_steps SET status = 'queued', progress = NULL, message = ?,
+                               error_code = NULL, started_at = NULL, finished_at = NULL
+                           WHERE task_id = ? AND kind = 'analyze_comments'
+                             AND error_code = 'comments_analysis_stale'
+                             AND NOT EXISTS (SELECT 1 FROM model_runs WHERE model_runs.step_id = task_steps.id)""",
+                        ("等待评论采集后继续筛选", task_id),
+                    )
             connection.execute(
                 """UPDATE task_steps SET status = 'queued', progress = NULL,
                        message = ?, error_code = NULL, started_at = NULL, finished_at = NULL
@@ -1246,6 +1259,256 @@ class TaskRunner:
             status=TaskStatus.RUNNING.value if scheduler_active else TaskStatus.QUEUED.value,
             message="评论重试已排队，其他步骤继续运行" if scheduler_active else "等待评论重试",
         )
+
+    def reconfigure_comment_collection(
+        self,
+        task_id: str,
+        step_id: str,
+        *,
+        sort_order: str,
+        include_replies: bool,
+        reanalyze_comments: bool,
+        consent_provider_id: str | None = None,
+        consent_model_id: str | None = None,
+    ) -> None:
+        """Update comment scope and schedule only the affected comment steps."""
+        if sort_order not in {"likes_desc", "time_desc", "time_asc"}:
+            raise RunnerError("invalid_comment_sort", "评论排序方式无效。", status_code=422)
+        if not isinstance(include_replies, bool) or not isinstance(reanalyze_comments, bool):
+            raise RunnerError("invalid_comment_options", "评论采集设置无效。", status_code=422)
+        if reanalyze_comments and (
+            not isinstance(consent_provider_id, str) or not consent_provider_id
+            or not isinstance(consent_model_id, str) or not consent_model_id
+        ):
+            raise RunnerError("model_consent_required", "重新筛选需要有效的模型授权。", status_code=409)
+
+        self.start()
+        archive_root = self.require_archive_root()
+        with self._lock:
+            task = self.repository.get_task(task_id)
+            if task is None:
+                raise KeyError("task not found")
+            comment_step = next((item for item in task.steps if item.id == step_id), None)
+            if comment_step is None or comment_step.kind is not StepKind.COMMENTS:
+                raise RunnerError("invalid_comment_step", "任务没有对应的评论采集步骤。", status_code=422)
+            if comment_step.status == StepStatus.RUNNING.value:
+                raise RunnerError("comments_active", "评论采集正在执行，请等本轮结束后再修改设置。", status_code=409)
+            if task.status == TaskStatus.CANCELLED.value:
+                raise RunnerError("task_cancelled", "已取消的任务不能重新采集评论。", status_code=409)
+            if self._cancel_events.get(task_id, threading.Event()).is_set():
+                raise RunnerError("task_cancelling", "任务正在取消，请稍后再修改评论设置。", status_code=409)
+
+            analysis_step = next(
+                (item for item in task.steps if item.kind is StepKind.ANALYZE_COMMENTS), None
+            )
+            if analysis_step is not None and (
+                analysis_step.status == StepStatus.RUNNING.value
+                or (analysis_step.status == StepStatus.QUEUED.value and comment_step.status != StepStatus.QUEUED.value)
+            ):
+                raise RunnerError("comment_analysis_active", "评论筛选正在排队或执行，请等本轮结束后再修改设置。", status_code=409)
+            if reanalyze_comments and analysis_step is None:
+                raise RunnerError("comment_analysis_missing", "当前任务没有评论筛选步骤。", status_code=422)
+
+            with self.database.transaction() as connection:
+                state = connection.execute(
+                    "SELECT * FROM comment_collection_state WHERE task_id = ?", (task_id,)
+                ).fetchone()
+            if state is None:
+                raise RunnerError("comment_state_missing", "任务没有可更新的评论采集设置。", status_code=409)
+
+            previous_sort = str(state["sort_order"])
+            previous_replies = bool(state["include_replies"])
+            scope_changed = previous_replies != include_replies
+            sort_changed = previous_sort != sort_order
+            if not scope_changed and not sort_changed:
+                raise RunnerError("comment_settings_unchanged", "评论采集设置没有变化。", status_code=422)
+
+            scheduled = task_id in self._queued_ids or task_id in self._scheduling_tasks
+            if task.status in {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value} and not scheduled:
+                raise RunnerError("task_state_changed", "任务调度状态正在恢复，请刷新后重试。", status_code=409)
+
+            if comment_step.status == StepStatus.QUEUED.value:
+                if not scheduled or task.status not in {TaskStatus.QUEUED.value, TaskStatus.RUNNING.value}:
+                    raise RunnerError("task_state_changed", "任务调度状态正在恢复，请刷新后重试。", status_code=409)
+                now = _utc_now_iso()
+                with self.database.transaction(write=True) as connection:
+                    if scope_changed:
+                        connection.execute(
+                            "DELETE FROM comment_collection_items WHERE task_id = ?", (task_id,)
+                        )
+                        connection.execute(
+                            """UPDATE comment_collection_state SET next_cursor = NULL,
+                                   page_count = 0, collected_count = 0, missing_like_count = 0,
+                                   missing_fields_json = '{}', stop_reason = NULL, status = 'queued',
+                                   sort_order = ?, include_replies = ?, updated_at = ?
+                               WHERE task_id = ?""",
+                            (sort_order, int(include_replies), now, task_id),
+                        )
+                    else:
+                        connection.execute(
+                            "UPDATE comment_collection_state SET sort_order = ?, updated_at = ? WHERE task_id = ?",
+                            (sort_order, now, task_id),
+                        )
+                    if analysis_step is not None:
+                        if reanalyze_comments:
+                            connection.execute(
+                                """INSERT INTO consents (
+                                       id, task_id, step_kind, provider_id, model_id,
+                                       artifact_ids_json, authorized, authorized_at
+                                   ) VALUES (?, ?, 'analyze_comments', ?, ?, '[]', 1, ?)""",
+                                (uuid.uuid4().hex, task_id, consent_provider_id, consent_model_id, now),
+                            )
+                            analysis_status = StepStatus.QUEUED.value
+                            analysis_message = "等待新评论采集完成后重新筛选"
+                            analysis_error = None
+                        else:
+                            analysis_status = StepStatus.BLOCKED.value
+                            analysis_message = "评论资料将按新设置更新；完成后需确认是否重新筛选"
+                            analysis_error = "comments_analysis_stale"
+                        connection.execute(
+                            """UPDATE task_steps SET status = ?, progress = NULL, message = ?,
+                                   error_code = ?, input_artifact_ids_json = '[]',
+                                   started_at = NULL, finished_at = NULL
+                               WHERE task_id = ? AND id = ?""",
+                            (analysis_status, analysis_message, analysis_error, task_id, analysis_step.id),
+                        )
+                    connection.execute("UPDATE tasks SET updated_at = ? WHERE id = ?", (now, task_id))
+                return
+
+            if scope_changed:
+                now = _utc_now_iso()
+                with self.database.transaction(write=True) as connection:
+                    connection.execute(
+                        "DELETE FROM comment_collection_items WHERE task_id = ?", (task_id,)
+                    )
+                    connection.execute(
+                        """UPDATE comment_collection_state SET next_cursor = NULL,
+                               page_count = 0, collected_count = 0, missing_like_count = 0,
+                               missing_fields_json = '{}', stop_reason = NULL, status = 'queued',
+                               sort_order = ?, include_replies = ?, updated_at = ?
+                           WHERE task_id = ?""",
+                        (sort_order, int(include_replies), now, task_id),
+                    )
+                    if reanalyze_comments and analysis_step is not None:
+                        connection.execute(
+                            """INSERT INTO consents (
+                                   id, task_id, step_kind, provider_id, model_id,
+                                   artifact_ids_json, authorized, authorized_at
+                               ) VALUES (?, ?, 'analyze_comments', ?, ?, '[]', 1, ?)""",
+                            (uuid.uuid4().hex, task_id, consent_provider_id, consent_model_id, now),
+                        )
+                        analysis_status = StepStatus.QUEUED.value
+                        analysis_message = "等待新评论采集完成后重新筛选"
+                        analysis_error = None
+                    else:
+                        analysis_status = StepStatus.BLOCKED.value
+                        analysis_message = "评论资料将按新设置更新；完成后需确认是否重新筛选"
+                        analysis_error = "comments_analysis_stale"
+                    if analysis_step is not None:
+                        connection.execute(
+                            """UPDATE task_steps SET status = ?, progress = NULL, message = ?,
+                                   error_code = ?, input_artifact_ids_json = '[]',
+                                   started_at = NULL, finished_at = NULL
+                               WHERE task_id = ? AND id = ?""",
+                            (analysis_status, analysis_message, analysis_error, task_id, analysis_step.id),
+                        )
+                    connection.execute(
+                        """UPDATE task_steps SET status = 'partial', progress = NULL,
+                               message = '等待按新设置重采评论', error_code = NULL,
+                               started_at = NULL, finished_at = NULL
+                           WHERE task_id = ? AND id = ?""",
+                        (task_id, step_id),
+                    )
+                self.retry_step(
+                    task_id, step_id, continue_comment_analysis=reanalyze_comments
+                )
+                return
+
+            # A sort-only change reuses saved comments and creates a new immutable note version.
+            with self.database.transaction(write=True) as connection:
+                connection.execute(
+                    "UPDATE comment_collection_state SET sort_order = ?, updated_at = ? WHERE task_id = ?",
+                    (sort_order, _utc_now_iso(), task_id),
+                )
+            from .steps.comments import _write_comment_note
+
+            context = StepContext(
+                task=task,
+                step=comment_step,
+                repository=self.repository,
+                archive_root=archive_root,
+                cancel_event=threading.Event(),
+                progress=lambda *_args, **_kwargs: None,
+                transient_source_url=task.source.value,
+                app_config=self.config,
+            )
+            try:
+                note_id = _write_comment_note(context, str(state["stop_reason"] or "评论排序已更新"))
+            except BaseException:
+                with self.database.transaction(write=True) as connection:
+                    connection.execute(
+                        "UPDATE comment_collection_state SET sort_order = ?, updated_at = ? WHERE task_id = ?",
+                        (previous_sort, _utc_now_iso(), task_id),
+                    )
+                raise
+
+            if analysis_step is None:
+                with self.database.transaction(write=True) as connection:
+                    row = connection.execute(
+                        "SELECT output_artifact_ids_json FROM task_steps WHERE task_id = ? AND id = ?",
+                        (task_id, step_id),
+                    ).fetchone()
+                    output_ids = json.loads(row["output_artifact_ids_json"]) if row else []
+                    if not isinstance(output_ids, list):
+                        output_ids = []
+                    if note_id not in output_ids:
+                        output_ids.append(note_id)
+                    connection.execute(
+                        "UPDATE task_steps SET output_artifact_ids_json = ?, message = ? WHERE task_id = ? AND id = ?",
+                        (json.dumps(output_ids, separators=(",", ":")), "评论顺序已更新，评论资料已重建", task_id, step_id),
+                    )
+                return
+
+            now = _utc_now_iso()
+            with self.database.transaction(write=True) as connection:
+                row = connection.execute(
+                    "SELECT output_artifact_ids_json FROM task_steps WHERE task_id = ? AND id = ?",
+                    (task_id, step_id),
+                ).fetchone()
+                output_ids = json.loads(row["output_artifact_ids_json"]) if row else []
+                if not isinstance(output_ids, list):
+                    output_ids = []
+                if note_id not in output_ids:
+                    output_ids.append(note_id)
+                connection.execute(
+                    "UPDATE task_steps SET output_artifact_ids_json = ?, message = ? WHERE task_id = ? AND id = ?",
+                    (json.dumps(output_ids, separators=(",", ":")), "评论顺序已更新，评论资料已重建", task_id, step_id),
+                )
+                if reanalyze_comments:
+                    connection.execute(
+                        """INSERT INTO consents (
+                               id, task_id, step_kind, provider_id, model_id,
+                               artifact_ids_json, authorized, authorized_at
+                           ) VALUES (?, ?, 'analyze_comments', ?, ?, ?, 1, ?)""",
+                        (uuid.uuid4().hex, task_id, consent_provider_id, consent_model_id,
+                         json.dumps([note_id], separators=(",", ":")), now),
+                    )
+                    analysis_status = StepStatus.QUEUED.value if scheduled else StepStatus.PARTIAL.value
+                    analysis_message = "等待按新排序重新筛选评论"
+                    analysis_error = None
+                else:
+                    analysis_status = StepStatus.BLOCKED.value
+                    analysis_message = "评论顺序已更新；需确认是否按新资料重新筛选"
+                    analysis_error = "comments_analysis_stale"
+                connection.execute(
+                    """UPDATE task_steps SET status = ?, progress = NULL, message = ?,
+                           error_code = ?, input_artifact_ids_json = '[]',
+                           started_at = NULL, finished_at = NULL
+                       WHERE task_id = ? AND id = ?""",
+                    (analysis_status, analysis_message, analysis_error, task_id, analysis_step.id),
+                )
+            if reanalyze_comments and not scheduled:
+                self.retry_step(task_id, analysis_step.id)
 
     def _transient_source_for_task(
         self,
@@ -2093,20 +2356,54 @@ class TaskRunner:
                 note = _comment_note_artifact(context)
                 with self.database.transaction() as connection:
                     consent = connection.execute(
-                        """SELECT artifact_ids_json, authorized FROM consents WHERE task_id = ? AND step_kind = 'analyze_comments'
+                        """SELECT artifact_ids_json, authorized, authorized_at FROM consents
+                           WHERE task_id = ? AND step_kind = 'analyze_comments'
                            AND authorized = 1 ORDER BY authorized_at DESC, rowid DESC LIMIT 1""",
                         (item.task_id,),
                     ).fetchone()
-                    previous_runs = connection.execute(
-                        "SELECT COUNT(*) FROM model_runs WHERE task_id = ? AND step_id = ?",
+                    run_state = connection.execute(
+                        """SELECT COUNT(*) AS run_count,
+                                  MAX(COALESCE(finished_at, created_at)) AS last_run_at
+                           FROM model_runs WHERE task_id = ? AND step_id = ?""",
                         (item.task_id, pending.id),
-                    ).fetchone()[0]
+                    ).fetchone()
                 try:
                     approved = json.loads(consent["artifact_ids_json"]) if consent else None
                 except (TypeError, json.JSONDecodeError):
                     approved = None
-                first_authorized_call = consent is not None and bool(consent["authorized"]) and approved == [] and previous_runs == 0
-                if approved != [note.id] and not first_authorized_call:
+                previous_runs = int(run_state["run_count"] or 0)
+                first_authorized_call = consent is not None and approved == [] and previous_runs == 0
+                fresh_reauthorization = (
+                    consent is not None
+                    and approved == []
+                    and previous_runs > 0
+                    and run_state["last_run_at"] is not None
+                    and str(consent["authorized_at"]) > str(run_state["last_run_at"])
+                )
+                from .knowledge_card_options import DOUBAO_CLI, get_step_options
+
+                cli_options = get_step_options(
+                    self.database, item.task_id, StepKind.ANALYZE_COMMENTS.value
+                )
+                first_cli_authorized_call = (
+                    previous_runs == 0
+                    and cli_options["execution"] == DOUBAO_CLI
+                    and bool(cli_options.get("cli_authorized_at"))
+                )
+                fresh_cli_reauthorization = (
+                    previous_runs > 0
+                    and cli_options["execution"] == DOUBAO_CLI
+                    and bool(cli_options.get("cli_authorized_at"))
+                    and run_state["last_run_at"] is not None
+                    and str(cli_options["cli_authorized_at"]) > str(run_state["last_run_at"])
+                )
+                if (
+                    approved != [note.id]
+                    and not first_authorized_call
+                    and not fresh_reauthorization
+                    and not first_cli_authorized_call
+                    and not fresh_cli_reauthorization
+                ):
                     raise RunnerError("comments_analysis_stale", "评论资料已更新或授权不可用，请确认是否使用已保存的评论继续分析。")
             if pending.kind is StepKind.TRANSCRIBE:
                 with self._transcribe_lock:

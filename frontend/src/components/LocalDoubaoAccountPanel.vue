@@ -33,7 +33,7 @@ const statusLabel = computed(() => {
   if (!status.value) return '正在检查'
   const labels: Record<LocalDoubaoStatus['status'], string> = {
     ready: '已登录',
-    not_installed: '未检测到 CLI',
+    not_installed: '未检测到豆包',
     unsupported: '版本不受支持',
     not_logged_in: '未登录',
     login_unknown: '状态待确认',
@@ -106,7 +106,7 @@ async function pollLoginState(): Promise<void> {
     loginState.value = await api.getLocalDoubaoLoginState()
     if (isLoginPending.value) scheduleLoginPoll()
     else if (loginState.value.status === 'ready') {
-      notice.value = '豆包已登录，当前 CLI 默认模型已加载。'
+      notice.value = '豆包已登录，当前豆包默认模型已加载。'
       await refreshStatus()
     } else if (loginState.value.status === 'failed' || loginState.value.status === 'timed_out') {
       error.value = loginState.value.message
@@ -152,7 +152,7 @@ async function logout(): Promise<void> {
   if (logoutLoading.value) return
   try {
     await ElMessageBox.confirm(
-      '退出后，工作台将无法继续调用当前豆包 CLI 账号。若豆包 CLI 正在执行工作台任务，系统会阻止退出；请等待任务结束后重试。',
+      '退出后，工作台将无法继续调用当前豆包账号。若豆包正在执行工作台任务，系统会阻止退出；请等待任务结束后重试。',
       '退出豆包登录',
       { confirmButtonText: '退出登录', cancelButtonText: '取消', type: 'warning' },
     )
@@ -182,7 +182,7 @@ async function saveModel(): Promise<void> {
   notice.value = ''
   try {
     applyModels(await api.saveLocalDoubaoModel(selectedModelId.value))
-    notice.value = '豆包 CLI 默认模型已保存；后续新建的本机 AI 任务将使用该模型。'
+    notice.value = '豆包默认模型已保存；后续新建的本机 AI 任务将使用该模型。'
   } catch (cause) {
     error.value = errorMessage(cause)
   } finally {
@@ -208,12 +208,12 @@ onBeforeUnmount(() => {
     <el-alert v-if="error" class="doubao-alert" type="error" :closable="false" show-icon role="alert">{{ error }}</el-alert>
     <el-alert v-if="notice" class="doubao-alert" type="success" :closable="false" show-icon role="status">{{ notice }}</el-alert>
 
-    <p v-if="loading" class="helper" role="status">正在检查豆包 CLI 与登录状态…</p>
+    <p v-if="loading" class="helper" role="status">正在检查豆包与登录状态…</p>
     <template v-else>
       <div class="doubao-account-card">
         <img :src="doubaoLogo" class="doubao-account-logo" alt="" aria-hidden="true">
         <div class="doubao-account-copy">
-          <strong>豆包桌面 App 账号</strong>
+          <strong>豆包</strong>
         </div>
         <div class="doubao-account-actions">
           <el-button v-if="isReady" :disabled="logoutLoading || modelLoading" @click="refreshStatus">刷新状态</el-button>
@@ -224,7 +224,7 @@ onBeforeUnmount(() => {
       </div>
 
       <div v-if="isLoginPending" class="doubao-qr-area" aria-live="polite">
-        <img v-if="loginState?.qr_available" :src="qrUrl" alt="豆包 CLI 登录二维码" class="doubao-qr-image">
+        <img v-if="loginState?.qr_available" :src="qrUrl" alt="豆包登录二维码" class="doubao-qr-image">
         <div v-else class="doubao-qr-placeholder">正在生成登录二维码…</div>
         <p>{{ loginState?.message || '请使用豆包 App 扫码并确认登录。' }}</p>
         <p class="helper">扫码后请在豆包 App 中完成确认，工作台会自动检测登录结果。</p>
@@ -232,8 +232,8 @@ onBeforeUnmount(() => {
       <section class="doubao-model-config" aria-labelledby="doubao-model-title">
         <div class="doubao-model-head">
           <div>
-            <h3 id="doubao-model-title">豆包 CLI 模型配置</h3>
-            <p class="helper">从当前账号的 CLI 模型列表选择工作台默认模型；未保存时沿用 CLI 标记的默认模型。</p>
+            <h3 id="doubao-model-title">豆包</h3>
+            <p class="helper">从当前账号的豆包模型列表选择工作台默认模型；未保存时沿用豆包默认模型。</p>
           </div>
           <el-button :disabled="!isReady || modelLoading" :loading="modelLoading" @click="refreshModels">刷新模型列表</el-button>
         </div>
@@ -247,8 +247,8 @@ onBeforeUnmount(() => {
             :disabled="!isReady || modelLoading || models.length === 0"
             placeholder="请先登录并读取模型列表"
           >
-            <el-option v-for="model in models" :key="model.id" :label="`${model.name}${model.is_default ? ' · CLI 默认' : ''}`" :value="model.id">
-              <span>{{ model.name }}<small v-if="model.is_default" class="doubao-default-label">CLI 默认</small></span>
+            <el-option v-for="model in models" :key="model.id" :label="`${model.name}${model.is_default ? ' · 豆包默认' : ''}`" :value="model.id">
+              <span>{{ model.name }}<small v-if="model.is_default" class="doubao-default-label">豆包默认</small></span>
               <small class="doubao-model-id">{{ model.id }}</small>
             </el-option>
           </el-select>
@@ -260,7 +260,7 @@ onBeforeUnmount(() => {
           已保存的模型在当前登录账号中不可用。请选择当前账号支持的模型并保存后，才能执行豆包 AI 任务。
         </el-alert>
         <p v-else-if="isReady && savedModelId" class="helper doubao-model-current">当前已保存：{{ models.find((item) => item.id === savedModelId)?.name || savedModelId }}（{{ savedModelId }}）</p>
-        <p v-else-if="isReady && cliDefaultModelId" class="helper doubao-model-current">当前使用 CLI 默认模型：{{ models.find((item) => item.id === cliDefaultModelId)?.name || cliDefaultModelId }}（{{ cliDefaultModelId }}）</p>
+        <p v-else-if="isReady && cliDefaultModelId" class="helper doubao-model-current">当前使用豆包默认模型：{{ models.find((item) => item.id === cliDefaultModelId)?.name || cliDefaultModelId }}（{{ cliDefaultModelId }}）</p>
       </section>
     </template>
   </section>

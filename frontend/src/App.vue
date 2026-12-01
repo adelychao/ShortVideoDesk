@@ -123,7 +123,7 @@ onUnmounted(() => {
       <div class="sidebar-spacer"></div>
     </aside>
 
-    <div class="main-area">
+    <div class="main-area" :class="{ 'is-video-publish-create': route.name === 'video-publish-create' }">
       <header class="topbar">
         <nav class="breadcrumb" aria-label="面包屑导航">
           <RouterLink to="/">工作区</RouterLink>

@@ -65,22 +65,22 @@ def get_doubao_cli_status() -> dict[str, str | None]:
     """Check installation, supported version and verified account login."""
     runtime = _resolve_cli()
     if runtime is None:
-        return _status("not_installed", None, "未检测到豆包 CLI。请安装官方 @bytedance/doubao-cli 并重新检测。")
+        return _status("not_installed", None, "未检测到豆包。请安装官方 @bytedance/doubao-cli 并重新检测。")
 
     deadline = time.monotonic() + _STATUS_TIMEOUT_SECONDS
     try:
         version_result = _run_info_command([*runtime, "--version"], _remaining(deadline))
     except (OSError, subprocess.TimeoutExpired):
-        return _status("login_unknown", None, "豆包 CLI 检测超时或无法启动，请检查安装后重试。")
+        return _status("login_unknown", None, "豆包检测超时或无法启动，请检查安装后重试。")
     if version_result.returncode != 0:
-        return _status("not_installed", None, "豆包 CLI 运行组件不完整，请重新安装官方 @bytedance/doubao-cli。")
+        return _status("not_installed", None, "豆包运行组件不完整，请重新安装官方 @bytedance/doubao-cli。")
     match = _VERSION.search(_combined_output(version_result))
     if match is None:
-        return _status("unsupported", None, "无法识别豆包 CLI 版本，请更新到受支持版本后重试。")
+        return _status("unsupported", None, "无法识别豆包版本，请更新到受支持版本后重试。")
     version_tuple = tuple(int(part) for part in match.groups())
     version = ".".join(match.groups())
     if version_tuple < MINIMUM_SUPPORTED_VERSION:
-        return _status("unsupported", version, f"豆包 CLI {version} 版本过旧，请更新后重试。")
+        return _status("unsupported", version, f"豆包 {version} 版本过旧，请更新后重试。")
 
     try:
         auth_result = _run_info_command([*runtime, "auth", "status", "--verify"], _remaining(deadline))
@@ -91,9 +91,9 @@ def get_doubao_cli_status() -> dict[str, str | None]:
 
     auth_output = _combined_output(auth_result).casefold()
     if auth_result.returncode == 0 and not _has_login_failure(auth_output):
-        return _status("ready", version, f"豆包 CLI {version} 已安装并登录。")
+        return _status("ready", version, f"豆包 {version} 已安装并登录。")
     if _has_login_failure(auth_output):
-        return _status("not_logged_in", version, "豆包 CLI 尚未登录。请在当前 Windows 用户下运行 doubao login。")
+        return _status("not_logged_in", version, "豆包尚未登录。请在当前 Windows 用户下运行 doubao login。")
     return _status("login_unknown", version, "无法确认豆包登录状态；可运行 doubao auth status --verify 检查。")
 
 

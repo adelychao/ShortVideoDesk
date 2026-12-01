@@ -56,6 +56,7 @@ def collect_comments(context: StepContext) -> StepResult:
     source = replace(source, source_id=source_id)
 
     access_mode = get_task_access_mode(database, context.task.id)
+    include_replies = _collection_includes_replies(database, context.task.id)
     cookies = None
     if access_mode == "account":
         try:
@@ -70,9 +71,14 @@ def collect_comments(context: StepContext) -> StepResult:
                 )
         except PlatformAccountError as exc:
             raise RunnerError("platform_account_required", str(exc), status_code=409) from exc
-    adapter = _create_comment_adapter(source, access_mode, cookies)
+    adapter = _create_comment_adapter(source, access_mode, cookies, include_replies=include_replies)
     _set_adapter_progress(adapter, context)
-    cursor = collection_cursor(database, context.task.id)
+    cursor = _collection_start_cursor(
+        database,
+        context.task.id,
+        include_replies=include_replies,
+        retry_count=int(getattr(context.step, "retry_count", 0) or 0),
+    )
     previous_count = _collection_count(database, context.task.id)
     pages = 0
     collected = 0
@@ -107,7 +113,9 @@ def collect_comments(context: StepContext) -> StepResult:
                     _record_automatic_retry(database, context.task.id, context.step.id)
                     context.progress(context.step.id, None, "评论获取暂时失败，系统正在自动重试（1/1）。")
                     adapter.close()
-                    adapter = _create_comment_adapter(source, access_mode, cookies)
+                    adapter = _create_comment_adapter(
+                        source, access_mode, cookies, include_replies=include_replies
+                    )
                     _set_adapter_progress(adapter, context)
                     try:
                         page = adapter.fetch_page(source, cursor)
@@ -150,8 +158,9 @@ def collect_comments(context: StepContext) -> StepResult:
             if page_stop_reason and "楼中楼" in page_stop_reason:
                 page_reply_warning = page_reply_warning or page_stop_reason
                 page_stop_reason = None
-            if page_reply_warning and page_reply_warning not in reply_warnings:
-                reply_warnings.append(page_reply_warning)
+            _record_reply_warning_snapshot(reply_warnings, page_reply_warning)
+            if include_replies and page_reply_warning:
+                partial = True
             if page_stop_reason and page_stop_reason not in {"平台已返回末页", "平台没有返回更多评论"}:
                 partial = True
                 stop_reason = page_stop_reason
@@ -192,7 +201,7 @@ def collect_comments(context: StepContext) -> StepResult:
             "result": {
                 "collected_count": collected,
                 "stop_reason": collection_reason,
-                "scope": "公开主评论，不包含楼中楼回复",
+                "scope": "公开主评论及楼中楼回复" if include_replies else "公开主评论，不包含楼中楼回复",
             }
         },
     )
@@ -201,6 +210,12 @@ def collect_comments(context: StepContext) -> StepResult:
 def _collection_reason(stop_reason: str, reply_warnings: list[str]) -> str:
     parts = [stop_reason, *reply_warnings]
     return "；".join(dict.fromkeys(part for part in parts if part))[:256]
+
+
+def _record_reply_warning_snapshot(warnings: list[str], warning: str | None) -> None:
+    # 适配器在分页中返回累计提示；只保留最新快照，避免计数更新后重复拼接旧提示。zhw; 2026-11-30 00:46:39
+    if warning:
+        warnings[:] = [warning]
 
 
 def _collection_count(database, task_id: str) -> int:
@@ -212,11 +227,43 @@ def _collection_count(database, task_id: str) -> int:
     return int(row["collected_count"]) if row else 0
 
 
+def _collection_start_cursor(
+    database: Database,
+    task_id: str,
+    *,
+    include_replies: bool,
+    retry_count: int,
+) -> str | None:
+    # 开启楼中楼的部分任务在重试时从第一页复核，以重试之前失败的回复分支；保存操作按作品评论 ID 去重。zhw; 2026-11-30 00:31:44
+    if include_replies and retry_count > 0:
+        return None
+    return collection_cursor(database, task_id)
+
+
+def _collection_includes_replies(database, task_id: str) -> bool:
+    with database.transaction() as connection:
+        row = connection.execute(
+            "SELECT include_replies FROM comment_collection_state WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+    return bool(row["include_replies"]) if row is not None else False
+
+
 def _create_comment_adapter(
-    source: SourceRecord, access_mode: str, cookies: list[dict[str, object]] | None
+    source: SourceRecord,
+    access_mode: str,
+    cookies: list[dict[str, object]] | None,
+    *,
+    include_replies: bool = False,
 ) -> CommentAdapter:
     if access_mode == "account":
+        if include_replies:
+            return adapter_for(
+                source.platform, cookies=cookies, authenticated=True, include_replies=True
+            )
         return adapter_for(source.platform, cookies=cookies, authenticated=True)
+    if include_replies:
+        return adapter_for(source.platform, include_replies=True)
     return adapter_for(source.platform)
 
 
@@ -286,17 +333,20 @@ def _write_comment_note(context: StepContext, stop_reason: str) -> str:
     lines = [
         f"# {title} · 评论资料",
         "",
+        f"采集范围：{'公开主评论及楼中楼回复' if bool(state['include_replies']) else '公开主评论（不含楼中楼回复）'}",
+        "",
         "## 评论",
         "",
-        "| 序号 | 点赞数 | 评论内容 |",
-        "| ---: | ---: | --- |",
+        "| 序号 | 点赞数 | 类型 / 上级评论 ID | 评论内容 |",
+        "| ---: | ---: | --- | --- |",
     ]
     for index, row in enumerate(rows, start=1):
         if context.cancel_event.is_set():
             raise TaskCancelled
         likes = row["like_count"] if row["like_count"] is not None else "未提供"
         content = " ".join(part for part in _markdown_text(row["text"]).splitlines() if part)
-        lines.append(f"| {index} | {likes} | {content} |")
+        relation = f"回复评论 {_markdown_text(row['parent_id'])}" if row["parent_id"] else "主评论"
+        lines.append(f"| {index} | {likes} | {relation} | {content} |")
     lines.append("")
     content = "\n".join(lines).encode("utf-8")
     target = _choose_note_target(archive_folder, context.task.id)

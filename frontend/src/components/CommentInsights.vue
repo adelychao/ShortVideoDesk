@@ -215,19 +215,19 @@ onBeforeUnmount(() => { controller?.abort(); sequence++; settingsSequence++; pre
     </div>
     <button v-if="result && !isRunning && canStart" class="button button-secondary button-small configure-button" type="button" @click="configure = !configure">{{ configure ? '收起分析配置' : '新建分析' }}</button>
     <div v-if="configure && section !== 'raw'" class="analysis-empty">
-      <p v-if="(retryable || analysisStep?.error_code === 'comments_analysis_stale') && textAiExecution === 'doubao_cli'">旧豆包 CLI 请求可能仍在处理；新分析不自动复用旧批次，用量与费用未知。</p>
+      <p v-if="(retryable || analysisStep?.error_code === 'comments_analysis_stale') && textAiExecution === 'doubao_cli'">旧豆包请求可能仍在处理；新分析不自动复用旧批次，用量与费用未知。</p>
       <p v-else-if="retryable || analysisStep?.error_code === 'comments_analysis_stale'">旧请求可能已经产生费用；新分析不自动复用旧批次，请先核对调用记录。</p>
       <p v-if="settingsLoading" role="status">正在读取评论分析设置…</p>
       <p v-if="settingsError" role="alert">{{ settingsError }} <button class="text-button" type="button" @click="loadAnalysisSettings">重试读取</button></p>
-      <p v-if="settingsReady && textAiExecution === 'doubao_cli'">使用全局评论分析设置：{{ options.mode === 'economy' ? `经济模式，最多 ${options.candidate_limit} 种文本 · ` : '全量模式 · ' }}每批最多 {{ options.batch_size }} 条。豆包 CLI 模式不执行金额或 Token 预算限制，用量和费用未知。</p>
+      <p v-if="settingsReady && textAiExecution === 'doubao_cli'">使用全局评论分析设置：{{ options.mode === 'economy' ? `经济模式，最多 ${options.candidate_limit} 种文本 · ` : '全量模式 · ' }}每批最多 {{ options.batch_size }} 条。豆包模式不执行金额或 Token 预算限制，用量和费用未知。</p>
       <p v-else-if="settingsReady">使用全局设置：{{ options.mode === 'economy' ? '经济模式' : '全量模式' }} · 每批最多 {{ options.batch_size }} 条 · {{ options.mode === 'economy' ? `最多 ${options.candidate_limit} 种文本 · ` : '' }}预算 {{ options.budget_cny }} 元 / {{ options.token_budget }} Token · 每批输出最多 {{ options.max_output_tokens }} Token · 输入 / 输出单价 {{ options.input_price_per_million }} / {{ options.output_price_per_million }} 元/百万 Token。</p>
       <RouterLink class="text-button" :to="{ name: 'settings', query: { tab: 'comments' } }">前往评论分析设置 →</RouterLink>
       <button class="button button-secondary button-small" type="button" :disabled="!settingsReady || previewBusy || busy" @click="previewAnalysis">{{ previewBusy ? '正在估算…' : '预览分析范围' }}</button>
       <p v-if="previewError" role="alert">{{ previewError }} <button class="text-button" type="button" @click="previewAnalysis">重试预览</button></p>
-      <p v-if="preview && textAiExecution === 'doubao_cli'">{{ preview.original_count }} 条原评论 · {{ preview.unique_text_count }} 种文本 · 模型候选 {{ preview.candidate_text_count }} 种文本 / {{ preview.candidate_original_count }} 条原评论 · 预计 {{ preview.estimated_batch_count }} 批。将发送本次采集的评论给豆包 CLI；工作台不限制预算，用量与费用未知。</p>
+      <p v-if="preview && textAiExecution === 'doubao_cli'">{{ preview.original_count }} 条原评论 · {{ preview.unique_text_count }} 种文本 · 模型候选 {{ preview.candidate_text_count }} 种文本 / {{ preview.candidate_original_count }} 条原评论 · 预计 {{ preview.estimated_batch_count }} 批。将发送本次采集的评论给豆包；工作台不限制预算，用量与费用未知。</p>
       <p v-else-if="preview">{{ preview.original_count }} 条原评论 · {{ preview.unique_text_count }} 种文本 · 模型候选 {{ preview.candidate_text_count }} 种文本 / {{ preview.candidate_original_count }} 条原评论 · 预计 {{ preview.estimated_batch_count }} 批。按每批用满输出上限估算：输入约 {{ preview.estimated_input_tokens }} Token、输出最多约 {{ preview.estimated_max_output_tokens }} Token、约 {{ preview.estimated_upper_cost_cny }} 元。{{ preview.estimate_note }}</p>
       <p v-if="preview && textAiExecution === 'cloud_api' && (preview.estimated_upper_cost_cny > options.budget_cny || preview.estimated_input_tokens + preview.estimated_max_output_tokens > options.token_budget)">按上述保守估算，处理全部候选可能超过当前预算；达到预算时将保留已完成结果并停止发送。</p>
-      <label class="consent"><input v-model="authorized" type="checkbox" /> {{ textAiExecution === 'doubao_cli' ? '我确认将本次采集到的评论发送给豆包 CLI 进行筛选。' : '我已核对模型单价、预算和发送范围，同意本次分析。' }}</label>
+      <label class="consent"><input v-model="authorized" type="checkbox" /> {{ textAiExecution === 'doubao_cli' ? '我确认将本次采集到的评论发送给豆包进行筛选。' : '我已核对模型单价、预算和发送范围，同意本次分析。' }}</label>
       <button class="button button-small" type="button" :disabled="!settingsReady || !authorized || !preview || busy" @click="start">{{ busy ? '正在提交…' : '开始分析' }}</button>
     </div>
     <template v-if="result">

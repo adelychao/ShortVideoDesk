@@ -234,8 +234,6 @@ class StepConsentRequest(BaseModel):
 class CollectionMediaSelectRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
-    confirm_over_limit: bool = False
-
 
 from .comment_analysis_settings import CommentAnalysisOptionsRequest
 
@@ -250,6 +248,7 @@ class CreateTaskRequest(BaseModel):
     script_style_ids: list[str] = Field(default_factory=list, max_length=MAX_SELECTED_SCRIPT_STYLES)
     allow_first_frame: bool = False
     comment_sort_order: str = Field(default="likes_desc", pattern="^(likes_desc|time_desc|time_asc)$")
+    include_comment_replies: bool = False
     comment_analysis_options: CommentAnalysisOptionsRequest | None = None
     transcription_mode: str = Field(default="cloud", pattern="^(cloud|local)$")
     ocr_mode: str = Field(default="cloud", pattern="^(cloud|local)$")
@@ -416,6 +415,14 @@ class AuthorizeCommentAnalysisRequest(BaseModel):
 
     artifact_id: str = Field(min_length=1, max_length=128)
     authorized: bool
+
+
+class ReconfigureCommentCollectionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    sort_order: str = Field(pattern="^(likes_desc|time_desc|time_asc)$")
+    include_replies: bool
+    reanalyze_comments: bool = False
 
 
 class ArtifactTextEditRequest(BaseModel):
@@ -1237,19 +1244,19 @@ def local_doubao_status() -> dict[str, str | None]:
 
 def _local_doubao_error_detail(code: str) -> str:
     return {
-        "doubao_cli_not_installed": "未检测到可运行的豆包 CLI，请检查本机安装。",
-        "doubao_cli_unsupported": "当前豆包 CLI 版本不受支持，请更新后重试。",
-        "doubao_not_logged_in": "豆包 CLI 尚未登录，请先扫码登录。",
+        "doubao_cli_not_installed": "未检测到可运行的豆包，请检查本机安装。",
+        "doubao_cli_unsupported": "当前豆包版本不受支持，请更新后重试。",
+        "doubao_not_logged_in": "豆包尚未登录，请先扫码登录。",
         "doubao_model_unavailable": "所选豆包模型不属于当前登录账号，请刷新模型列表并重新保存默认模型。",
-        "doubao_tasks_running": "豆包 CLI 正在执行任务，请结束后再退出登录。",
+        "doubao_tasks_running": "豆包正在执行任务，请结束后再退出登录。",
         "doubao_logout_in_progress": "豆包正在退出登录，请稍后重试。",
         "doubao_logout_failed": "豆包退出登录失败，请刷新状态后重试。",
-        "doubao_cli_busy": "豆包 CLI 正忙，请稍后重试。",
+        "doubao_cli_busy": "豆包正忙，请稍后重试。",
         "doubao_login_unknown": "无法确认豆包登录状态，请刷新状态后重试。",
-        "provider_timeout": "豆包 CLI 操作超时，请稍后重试。",
-        "provider_unavailable": "豆包 CLI 当前不可用，请检查登录状态后重试。",
-        "invalid_provider_response": "无法读取豆包模型列表，请更新 CLI 后重试。",
-    }.get(code, "豆包 CLI 操作失败，请刷新状态后重试。")
+        "provider_timeout": "豆包操作超时，请稍后重试。",
+        "provider_unavailable": "豆包当前不可用，请检查登录状态后重试。",
+        "invalid_provider_response": "无法读取豆包模型列表，请更新豆包后重试。",
+    }.get(code, "豆包操作失败，请刷新状态后重试。")
 
 
 def _local_doubao_model_payload(runner: TaskRunner, items: list[dict[str, object]]) -> dict[str, object]:
@@ -1734,11 +1741,10 @@ def preview_source(body: SourcePreviewRequest) -> dict[str, object]:
 @_router.post("/uploads", status_code=201, dependencies=[Depends(_same_origin)])
 async def upload_media(
     file: UploadFile = File(...),
-    confirm_over_limit: bool = Form(default=False),
 ) -> dict[str, object]:
     """Stream a validated local media file into private task staging."""
     try:
-        receipt = await save_upload(file, confirm_over_limit=confirm_over_limit)
+        receipt = await save_upload(file)
     except UploadError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except OSError as exc:
@@ -1781,14 +1787,8 @@ def select_collection_media(body: CollectionMediaSelectRequest, request: Request
     if not selected:
         return {"source": None}
     try:
-        source = register_collection_media_source(
-            _runner(request).database,
-            Path(selected),
-            confirm_over_limit=body.confirm_over_limit,
-        )
+        source = register_collection_media_source(_runner(request).database, Path(selected))
     except CollectionMediaError as exc:
-        if exc.code == "over_limit":
-            return {"source": None, "overLimit": True, "sizeBytes": exc.size_bytes}
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
     return {"source": source}
 
@@ -1860,7 +1860,7 @@ def create_task(body: CreateTaskRequest, request: Request) -> dict[str, object]:
     if text_ai_execution == KNOWLEDGE_CARD_DOUBAO_CLI and locally_executed_steps:
         cli_status = doubao_cli.get_doubao_cli_status()
         if cli_status.get("status") != "ready":
-            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包当前不可用。"))
         try:
             current_settings = runner.config.get_settings()
             doubao_cli.resolve_model_id(
@@ -1988,6 +1988,7 @@ def create_task(body: CreateTaskRequest, request: Request) -> dict[str, object]:
             allow_first_frame=body.allow_first_frame,
             step_kinds=[StepKind(step) for step in requested],
             comment_sort_order=body.comment_sort_order,
+            include_comment_replies=body.include_comment_replies,
             knowledge_card_execution=text_ai_execution,
             knowledge_card_cli_authorized=text_ai_cli_authorized,
             text_ai_execution_scope=text_ai_execution_scope,
@@ -2102,6 +2103,7 @@ def task_comments(
         state = {
             "status": str(state_row["status"]),
             "sort_order": str(state_row["sort_order"]),
+            "include_replies": bool(state_row["include_replies"]),
             "page_count": int(state_row["page_count"]),
             "collected_count": int(state_row["collected_count"]),
             "missing_like_count": int(state_row["missing_like_count"]),
@@ -2222,9 +2224,9 @@ def start_task_comment_analysis(
     if task_ai_options["execution"] == KNOWLEDGE_CARD_DOUBAO_CLI:
         cli_status = doubao_cli.get_doubao_cli_status()
         if cli_status.get("status") != "ready":
-            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包当前不可用。"))
         if not reauthorize_cli_retry(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value):
-            raise HTTPException(status_code=409, detail="此任务未保存豆包 CLI 执行配置，请刷新后重试。")
+            raise HTTPException(status_code=409, detail="此任务未保存豆包执行配置，请刷新后重试。")
     elif not _task_model_configuration_ready(runner, task_id):
         raise HTTPException(status_code=409, detail="原任务所用模型配置或 API Key 当前不可用。")
     options = body.options.model_dump() if body.options else None
@@ -2251,9 +2253,9 @@ def continue_task_comment_analysis(task_id: str, step_id: str, body: ContinueCom
     if cli_execution:
         cli_status = doubao_cli.get_doubao_cli_status()
         if cli_status.get("status") != "ready":
-            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包当前不可用。"))
         if not reauthorize_cli_retry(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value):
-            raise HTTPException(status_code=409, detail="此任务未保存豆包 CLI 执行配置，请刷新后重试。")
+            raise HTTPException(status_code=409, detail="此任务未保存豆包执行配置，请刷新后重试。")
     with runner._lock:
         task = runner.repository.get_task(task_id)
         step = next((item for item in task.steps if item.id == step_id), None) if task else None
@@ -2465,9 +2467,9 @@ def generate_scripts_from_selection(
     if task_ai_options["execution"] == KNOWLEDGE_CARD_DOUBAO_CLI:
         cli_status = doubao_cli.get_doubao_cli_status()
         if cli_status.get("status") != "ready":
-            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包当前不可用。"))
         if not reauthorize_cli_retry(runner.database, task_id, StepKind.GENERATE_SCRIPTS.value):
-            raise HTTPException(status_code=409, detail="此任务未保存豆包 CLI 执行配置，请刷新后重试。")
+            raise HTTPException(status_code=409, detail="此任务未保存豆包执行配置，请刷新后重试。")
     elif not _task_model_configuration_ready(runner, task_id):
         raise HTTPException(status_code=409, detail="原任务所用模型配置或 API Key 当前不可用。")
     try:
@@ -2531,7 +2533,7 @@ def generate_structure_from_selection(task_id: str, body: StructureAnalysisReque
     if body.execution == KNOWLEDGE_CARD_DOUBAO_CLI:
         cli_status = doubao_cli.get_doubao_cli_status()
         if cli_status.get("status") != "ready":
-            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+            raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包当前不可用。"))
         try:
             selected_model = doubao_cli.resolve_model_id(
                 runner.config.get_settings().get("doubao_cli_model_id"),
@@ -2540,7 +2542,7 @@ def generate_structure_from_selection(task_id: str, body: StructureAnalysisReque
         except doubao_cli.DoubaoCliError as exc:
             raise HTTPException(status_code=409, detail=_local_doubao_error_detail(exc.code)) from None
         if body.provider_id != KNOWLEDGE_CARD_DOUBAO_CLI or body.model_id != selected_model:
-            raise HTTPException(status_code=409, detail="豆包 CLI 模型配置已变化，请刷新后重新确认。")
+            raise HTTPException(status_code=409, detail="豆包模型配置已变化，请刷新后重新确认。")
     else:
         settings = task_model_settings(runner.config, task_id)
         if not _task_model_configuration_ready(runner, task_id):
@@ -4588,6 +4590,9 @@ def task_detail(task_id: str, request: Request) -> dict[str, object]:
                FROM model_runs WHERE task_id = ? ORDER BY created_at, id""",
             (task_id,),
         ).fetchall()
+        comment_state_row = connection.execute(
+            "SELECT * FROM comment_collection_state WHERE task_id = ?", (task_id,),
+        ).fetchone()
     access_mode = get_task_access_mode(runner.database, task_id)
     account_id, account_name = get_task_access_account(runner.database, task_id)
     knowledge_card_options = get_knowledge_card_task_options(runner.database, task_id)
@@ -4604,6 +4609,17 @@ def task_detail(task_id: str, request: Request) -> dict[str, object]:
         "text_ai_execution": get_text_ai_execution(runner.database, task_id),
         "knowledge_card_execution": knowledge_card_options["execution"],
         "transcription_config": _transcription_config_payload(runner, task_id),
+        "comment_state": ({
+            "status": str(comment_state_row["status"]),
+            "sort_order": str(comment_state_row["sort_order"]),
+            "include_replies": bool(comment_state_row["include_replies"]),
+            "page_count": int(comment_state_row["page_count"]),
+            "collected_count": int(comment_state_row["collected_count"]),
+            "missing_like_count": int(comment_state_row["missing_like_count"]),
+            "missing_fields": _json_object(comment_state_row["missing_fields_json"]),
+            "stop_reason": _safe_error(comment_state_row["stop_reason"]) if comment_state_row["stop_reason"] else None,
+            "updated_at": comment_state_row["updated_at"],
+        } if comment_state_row is not None else None),
         "artifacts": [
             _artifact_payload(row, runner.config.archive_root)
             for row in artifacts
@@ -5651,9 +5667,9 @@ def authorize_comment_analysis(
         if task_ai_options["execution"] == KNOWLEDGE_CARD_DOUBAO_CLI:
             cli_status = doubao_cli.get_doubao_cli_status()
             if cli_status.get("status") != "ready":
-                raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包 CLI 当前不可用。"))
+                raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包当前不可用。"))
             if not reauthorize_cli_retry(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value):
-                raise HTTPException(status_code=409, detail="此任务未保存豆包 CLI 执行配置，请刷新后重试。")
+                raise HTTPException(status_code=409, detail="此任务未保存豆包执行配置，请刷新后重试。")
             provider_id = KNOWLEDGE_CARD_DOUBAO_CLI
             try:
                 model_id = doubao_cli.resolve_model_id(
@@ -5681,6 +5697,94 @@ def authorize_comment_analysis(
         except RunnerError as exc:
             raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
     return {"queued": True, "authorized_artifact_ids": [body.artifact_id]}
+
+
+@_router.post(
+    "/tasks/{task_id}/steps/{step_id}/reconfigure-comments",
+    dependencies=[Depends(_same_origin)],
+)
+def reconfigure_comment_collection(
+    task_id: str,
+    step_id: str,
+    body: ReconfigureCommentCollectionRequest,
+    request: Request,
+) -> dict[str, object]:
+    runner = _runner(request)
+    with runner._lock:
+        task = runner.repository.get_task(task_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="任务不存在。")
+        comment_step = next((item for item in task.steps if item.id == step_id), None)
+        if comment_step is None or comment_step.kind is not StepKind.COMMENTS:
+            raise HTTPException(status_code=404, detail="评论采集步骤不存在。")
+        if comment_step.status == "running":
+            raise HTTPException(status_code=409, detail="评论采集正在执行，请等本轮结束后再修改设置。")
+        if task.status == "cancelled":
+            raise HTTPException(status_code=409, detail="已取消的任务不能重新采集评论。")
+        if comment_step.status == "queued" and task.status not in {"queued", "running"}:
+            raise HTTPException(status_code=409, detail="任务调度状态正在恢复，请刷新后重试。")
+
+        analysis_step = next((item for item in task.steps if item.kind is StepKind.ANALYZE_COMMENTS), None)
+        if analysis_step is not None and (
+            analysis_step.status == "running"
+            or (analysis_step.status == "queued" and comment_step.status != "queued")
+        ):
+            raise HTTPException(status_code=409, detail="评论筛选正在排队或执行，请等本轮结束后再修改设置。")
+        if body.reanalyze_comments and analysis_step is None:
+            raise HTTPException(status_code=422, detail="当前任务没有评论筛选步骤。")
+
+        with runner.database.transaction() as connection:
+            state = connection.execute(
+                "SELECT sort_order, include_replies FROM comment_collection_state WHERE task_id = ?",
+                (task_id,),
+            ).fetchone()
+        if state is None:
+            raise HTTPException(status_code=409, detail="任务没有可更新的评论采集设置。")
+        if (str(state["sort_order"]) == body.sort_order
+                and bool(state["include_replies"]) == body.include_replies):
+            raise HTTPException(status_code=422, detail="评论采集设置没有变化。")
+
+        provider_id: str | None = None
+        model_id: str | None = None
+        if body.reanalyze_comments:
+            task_ai_options = get_text_ai_step_options(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value)
+            if task_ai_options["execution"] == KNOWLEDGE_CARD_DOUBAO_CLI:
+                cli_status = doubao_cli.get_doubao_cli_status()
+                if cli_status.get("status") != "ready":
+                    raise HTTPException(status_code=409, detail=str(cli_status.get("message") or "豆包当前不可用。"))
+                provider_id = KNOWLEDGE_CARD_DOUBAO_CLI
+                try:
+                    model_id = doubao_cli.resolve_model_id(
+                        runner.config.get_settings().get("doubao_cli_model_id"),
+                        doubao_cli.list_models(),
+                    )
+                except doubao_cli.DoubaoCliError as exc:
+                    raise HTTPException(status_code=409, detail=_local_doubao_error_detail(exc.code)) from None
+                if not reauthorize_cli_retry(runner.database, task_id, StepKind.ANALYZE_COMMENTS.value):
+                    raise HTTPException(status_code=409, detail="此任务未保存豆包执行配置，请刷新后重试。")
+            else:
+                if not _task_model_configuration_ready(runner, task_id):
+                    raise HTTPException(status_code=409, detail="原任务所用模型配置或 API Key 当前不可用。")
+                settings = task_model_settings(runner.config, task_id)
+                provider_value = settings.get("model_provider")
+                model_value = settings.get("model_id")
+                if not isinstance(provider_value, str) or not provider_value or not isinstance(model_value, str) or not model_value:
+                    raise HTTPException(status_code=409, detail="原任务所用模型配置当前不可用。")
+                provider_id, model_id = provider_value, model_value
+
+        try:
+            runner.reconfigure_comment_collection(
+                task_id,
+                step_id,
+                sort_order=body.sort_order,
+                include_replies=body.include_replies,
+                reanalyze_comments=body.reanalyze_comments,
+                consent_provider_id=provider_id,
+                consent_model_id=model_id,
+            )
+        except RunnerError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    return task_detail(task_id, request)
 
 
 @_router.post(
@@ -5827,14 +5931,14 @@ def retry_step(
             if not cli_retry_authorized:
                 raise HTTPException(
                     status_code=422,
-                    detail="请确认本次会将对应材料重新发送给豆包 CLI。",
+                    detail="请确认本次会将对应材料重新发送给豆包。",
                 )
             if not reauthorize_cli_retry(runner.database, task_id, step.kind.value, step_id=step.id):
-                raise HTTPException(status_code=409, detail="此任务未保存豆包 CLI 执行配置，请刷新后重试。")
+                raise HTTPException(status_code=409, detail="此任务未保存豆包执行配置，请刷新后重试。")
         elif body is not None and (
             body.text_ai_cli_authorized is True or body.knowledge_card_cli_authorized is True
         ):
-            raise HTTPException(status_code=422, detail="当前任务步骤未配置为豆包 CLI 执行。")
+            raise HTTPException(status_code=422, detail="当前任务步骤未配置为豆包执行。")
         transcription_consent: tuple[str, str] | None = None
         if step.kind is StepKind.TRANSCRIBE:
             if local_asr.get_task_options(runner.database, task_id) is None:

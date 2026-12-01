@@ -66,9 +66,9 @@ async function loadDoubaoAgent(): Promise<void> {
       return
     }
     doubaoModels.value = await api.getLocalDoubaoModels()
-    if (!doubaoModels.value.selected_model_id) doubaoError.value = '豆包 CLI 没有可用的默认模型，请先到本机 AI 智能体设置中选择模型。'
+    if (!doubaoModels.value.selected_model_id) doubaoError.value = '豆包没有可用的默认模型，请先到本机 AI 智能体设置中选择模型。'
   } catch (cause) {
-    doubaoError.value = cause instanceof ApiError ? cause.message : '无法读取豆包 CLI 状态。'
+    doubaoError.value = cause instanceof ApiError ? cause.message : '无法读取豆包状态。'
   } finally { doubaoLoading.value = false }
 }
 async function submit(): Promise<void> {
@@ -120,7 +120,7 @@ watch([execution, transcriptId], () => { confirmed.value = false })
     <p v-else-if="!canStart" class="helper">任务正在执行或已取消，暂不能追加分析。</p>
     <p v-if="message" class="helper" role="status">{{ message }}</p>
     <p v-if="error && !dialog?.open" class="info-box form-error" role="alert">{{ error }}</p>
-    <details v-if="history.length"><summary>历史分析记录 · {{ history.length }} 项</summary><div v-for="item in history" :key="item.id" class="structure-history"><span>{{ new Date(item.created_at).toLocaleString() }} · {{ item.metadata.provider_id === 'doubao_cli' ? '豆包 CLI' : item.metadata.provider_id || '云端模型' }} · {{ item.metadata.model_id || '模型未记录' }}</span><button class="text-button" type="button" @click="showResult(item.id)">查看</button></div></details>
+    <details v-if="history.length"><summary>历史分析记录 · {{ history.length }} 项</summary><div v-for="item in history" :key="item.id" class="structure-history"><span>{{ new Date(item.created_at).toLocaleString() }} · {{ item.metadata.provider_id === 'doubao_cli' ? '豆包' : item.metadata.provider_id || '云端模型' }} · {{ item.metadata.model_id || '模型未记录' }}</span><button class="text-button" type="button" @click="showResult(item.id)">查看</button></div></details>
     <p v-else class="helper">暂无分析记录。</p>
     <div v-if="selectedResult" class="structure-result">
       <div class="panel-head"><div><h3>结构分析结果</h3><p>来源无法核对的模型引用需人工确认，不视为原文。</p></div><div class="button-row"><button class="text-button" type="button" :disabled="!markdown" @click="openFile()">打开文档</button><button class="text-button" type="button" :disabled="!markdown" @click="openFile(true)">打开目录</button></div></div>
@@ -140,10 +140,10 @@ watch([execution, transcriptId], () => { confirmed.value = false })
           <span><strong class="structure-execution-title"><img :src="doubaoLogo" class="structure-execution-logo" alt="" aria-hidden="true" />本机 AI 智能体 · 豆包</strong><small>{{ doubaoLoading ? '正在检查登录和模型…' : doubaoReady ? `当前模型：${doubaoModelName}` : '当前不可用' }}</small></span>
         </label>
       </fieldset>
-      <p v-if="doubaoLoading" class="helper" role="status">正在检查本机豆包 CLI 状态…</p>
-      <p v-else-if="!doubaoReady" class="helper" role="status">本机智能体当前不可用：{{ doubaoError || '请检查豆包 CLI 安装和登录状态。' }}</p>
+      <p v-if="doubaoLoading" class="helper" role="status">正在检查本机豆包状态…</p>
+      <p v-else-if="!doubaoReady" class="helper" role="status">本机智能体当前不可用：{{ doubaoError || '请检查豆包安装和登录状态。' }}</p>
       <RouterLink :to="{ name: 'settings', query: { tab: execution === 'doubao_cli' || !doubaoReady ? 'agents' : 'models' } }" class="text-button">{{ execution === 'doubao_cli' || !doubaoReady ? '本机 AI 智能体设置 →' : '云端模型设置 →' }}</RouterLink>
-      <label class="consent-check"><input v-model="confirmed" type="checkbox" /><span>{{ execution === 'doubao_cli' ? '我确认将所选文本发送给豆包 CLI，实际用量和费用未知。' : '我确认将所选文本发送至上述云端模型服务商。' }}</span></label>
+      <label class="consent-check"><input v-model="confirmed" type="checkbox" /><span>{{ execution === 'doubao_cli' ? '我确认将所选文本发送给豆包，实际用量和费用未知。' : '我确认将所选文本发送至上述云端模型服务商。' }}</span></label>
       <p v-if="error" class="info-box form-error" role="alert">{{ error }}</p>
       <div class="button-row"><button class="button" type="button" :disabled="busy || !confirmed || (execution === 'cloud_api' && (!provider || !model)) || (execution === 'doubao_cli' && !doubaoReady) || !transcriptId" @click="submit">{{ busy ? '正在创建…' : '开始分析' }}</button><button class="button button-secondary" type="button" :disabled="busy" @click="dialog?.close()">取消</button></div>
     </dialog>

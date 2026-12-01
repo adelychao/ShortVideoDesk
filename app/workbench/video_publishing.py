@@ -38,7 +38,12 @@ from .image_storage import (
     IMAGE_FILENAME, VIDEO_COVER_LEASE_SECONDS, image_directory, registered_image_path,
     remove_registered_image, store_image,
 )
-from .account_workbench_browser import AccountWorkbenchBrowserManager, PLATFORM_WORKBENCH_URLS
+from .account_workbench_browser import (
+    AccountWorkbenchBrowserManager,
+    AccountWorkbenchLoginRequired,
+    PLATFORM_WORKBENCH_URLS,
+)
+from .wechat_channels_login_browser import _configured_chrome_executable
 from .uploads import UploadError, UploadReceipt, _hash_upload, clean_upload_filename, delete_upload, get_upload, save_upload_from_path
 from .steps.import_media import _validate_media_header
 
@@ -164,7 +169,7 @@ def get_local_video_source(database: Database, source_id: str, *, verify_hash: b
             raise ValueError("changed")
     except (OSError, ValueError, UploadError) as exc:
         raise VideoPublishError("local_video_changed", "原创视频文件已移动、删除或发生变化，请重新选择视频。", 409) from exc
-    return UploadReceipt(source_id, str(row["filename"]), int(row["size_bytes"]), str(row["sha256"]), "video", False, path)
+    return UploadReceipt(source_id, str(row["filename"]), int(row["size_bytes"]), str(row["sha256"]), "video", path)
 
 
 def local_video_source_payload(receipt: UploadReceipt) -> dict[str, object]:
@@ -975,6 +980,25 @@ class SocialAutoUploadAdapter:
             argv.extend(["--collection", str(options["collection_name"])])
             if platform_id == "wechat_channels":
                 argv.append("--strict-collection")
+        if platform_id == "kuaishou":
+            for key, flag in (
+                ("kuaishou_creator_service_type", "--creator-service-type"),
+                ("kuaishou_creator_service_association", "--creator-service-association"),
+                ("kuaishou_author_statement", "--author-statement"),
+                ("kuaishou_location_region", "--location-region"),
+                ("kuaishou_location_address", "--location-address"),
+            ):
+                if options.get(key):
+                    argv.extend([flag, str(options[key])])
+            for key, enabled_flag, disabled_flag in (
+                ("kuaishou_allow_co_shot", "--allow-co-shot", "--disallow-co-shot"),
+                ("kuaishou_allow_download", "--allow-download", "--disallow-download"),
+                ("kuaishou_show_same_city", "--show-same-city", "--hide-same-city"),
+            ):
+                if key in options:
+                    argv.append(enabled_flag if options[key] else disabled_flag)
+            if options.get("kuaishou_visibility"):
+                argv.extend(["--visibility", str(options["kuaishou_visibility"])])
         if platform_id == "baijiahao":
             declaration = options.get("baijiahao_declaration")
             if not isinstance(declaration, str) or declaration not in _BAIJIAHAO_DECLARATIONS:
@@ -1065,6 +1089,15 @@ class SocialAutoUploadAdapter:
                 result.output,
                 timed_out=result.timed_out,
                 launch_error="当前配置的 SAU 项目不支持百家号定时发布，请更新 social-auto-upload 后重试。",
+            )
+        if (platform_id == "kuaishou" and result.returncode not in (None, 0)
+                and any(flag in argv for flag in ("--creator-service-type", "--creator-service-association", "--author-statement", "--location-region", "--location-address", "--allow-co-shot", "--disallow-co-shot", "--allow-download", "--disallow-download", "--show-same-city", "--hide-same-city", "--visibility"))
+                and "unrecognized arguments" in result.output.casefold()):
+            return SauResult(
+                result.returncode,
+                result.output,
+                timed_out=result.timed_out,
+                launch_error="当前配置的 SAU 项目不支持快手创作者中心表单选项，请更新 social-auto-upload 后重试。",
             )
         return result
 
@@ -1667,6 +1700,13 @@ def _normalize_video_publish_target_options(
         allowed_options.add("collection_name")
     if platform_id in {"kuaishou", "xiaohongshu"}:
         allowed_options.add("cover_ratio")
+    if platform_id == "kuaishou":
+        allowed_options.update({
+            "kuaishou_creator_service_type", "kuaishou_creator_service_association",
+            "kuaishou_author_statement", "kuaishou_location_region", "kuaishou_location_address",
+            "kuaishou_allow_co_shot", "kuaishou_allow_download", "kuaishou_show_same_city",
+            "kuaishou_visibility",
+        })
     if platform_id == "wechat_channels":
         allowed_options.update({
             "short_title", "save_as_draft", "declare_original", "content_label",
@@ -1700,6 +1740,33 @@ def _normalize_video_publish_target_options(
             options["collection_name"] = collection_name[:100]
         else:
             options.pop("collection_name")
+    if platform_id == "kuaishou":
+        for key in (
+            "kuaishou_creator_service_type", "kuaishou_creator_service_association",
+            "kuaishou_author_statement", "kuaishou_location_region", "kuaishou_location_address",
+        ):
+            if key not in options:
+                continue
+            if not isinstance(options[key], str):
+                raise VideoPublishError("kuaishou_option_invalid", "快手发布设置内容无效，请重新填写。")
+            value = options[key].strip()
+            if value:
+                options[key] = value
+            else:
+                options.pop(key)
+        location_keys = ("kuaishou_location_region", "kuaishou_location_address")
+        if any(key in options for key in location_keys) and not all(key in options for key in location_keys):
+            raise VideoPublishError("kuaishou_location_incomplete", "快手地点设置需要同时填写所在地区和详细地址。")
+        if "kuaishou_creator_service_association" in options and "kuaishou_creator_service_type" not in options:
+            raise VideoPublishError("kuaishou_service_incomplete", "快手关联服务或权益需要先选择作者服务类型。")
+        for key in ("kuaishou_allow_co_shot", "kuaishou_allow_download", "kuaishou_show_same_city"):
+            if key in options and type(options[key]) is not bool:
+                raise VideoPublishError("kuaishou_interaction_invalid", "快手互动设置无效，请重新选择。")
+        if "kuaishou_visibility" in options and (
+            not isinstance(options["kuaishou_visibility"], str)
+            or options["kuaishou_visibility"] not in {"public", "friends", "private"}
+        ):
+            raise VideoPublishError("kuaishou_visibility_invalid", "快手作品可见范围无效，请重新选择。")
     if "short_title" in options:
         short_title = str(options["short_title"]).strip()
         if short_title:
@@ -2264,18 +2331,18 @@ def save_video_publish_draft(
                         """INSERT INTO video_publish_drafts
                            (id, media_name, media_extension, media_size, media_sha256, confirmed_over_limit,
                             form_json, covers_json, created_at, updated_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                           VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)""",
                         (resolved_draft_id, media_name, media_extension, media.size_bytes, media.sha256,
-                         int(media.confirmed_over_limit), form_json, _json(cover_manifest), now, now),
+                         form_json, _json(cover_manifest), now, now),
                     )
                 else:
                     cursor = connection.execute(
                         """UPDATE video_publish_drafts
                            SET media_name = ?, media_extension = ?, media_size = ?, media_sha256 = ?,
-                               confirmed_over_limit = ?, form_json = ?, covers_json = ?, updated_at = ?, local_source_id = NULL
+                               confirmed_over_limit = 0, form_json = ?, covers_json = ?, updated_at = ?, local_source_id = NULL
                            WHERE id = ? AND updated_at = ?""",
                         (media_name, media_extension, media.size_bytes, media.sha256,
-                         int(media.confirmed_over_limit), form_json, _json(cover_manifest), now,
+                         form_json, _json(cover_manifest), now,
                          resolved_draft_id, str(existing["updated_at"])),
                     )
                     if cursor.rowcount != 1:
@@ -2416,7 +2483,6 @@ def _video_publish_draft_payload(
         payload.update({
             "media_extension": str(row["media_extension"]),
             "media_sha256": str(row["media_sha256"]),
-            "confirmed_over_limit": bool(row["confirmed_over_limit"]),
             "form": form,
             "covers": _decode_object(row["covers_json"]),
             "local_source_id": row["local_source_id"],
@@ -2504,8 +2570,7 @@ async def restore_video_publish_draft(database: Database, draft_id: str) -> dict
         media_path = get_video_publish_draft_media_path(database, draft_id)
         if media_path is None:
             return None
-        media_upload = await save_upload_from_path(media_path, filename=str(draft["media_name"]),
-                                                   confirm_over_limit=bool(draft["confirmed_over_limit"]))
+        media_upload = await save_upload_from_path(media_path, filename=str(draft["media_name"]))
     if media_upload and (media_upload.size_bytes != int(draft["media_size"]) or media_upload.sha256 != str(draft["media_sha256"])):
         if not local_source_id and media_upload:
             delete_upload(media_upload.upload_id)
@@ -3367,7 +3432,9 @@ class VideoPublishManager:
         self._deferred_thread: threading.Thread | None = None
         self._deferred_publish: set[str] = set()
         self._started = False
-        self.account_workbench_browser = AccountWorkbenchBrowserManager()
+        self.account_workbench_browser = AccountWorkbenchBrowserManager(
+            executable_path_resolver=self._account_workbench_executable_path,
+        )
 
     def start(self) -> None:
         with self._lock:
@@ -3448,9 +3515,33 @@ class VideoPublishManager:
             self.account_workbench_browser.open(account_id, platform_id, storage_state)
         except BrowserSafetyError as exc:
             raise VideoPublishError("browser_safety", str(exc), 409) from None
+        except AccountWorkbenchLoginRequired as exc:
+            message = "微信视频号工作台未接受当前登录状态，请重新登录该账号。"
+            update_video_publish_account_status(self.database, account_id, "error", message)
+            raise VideoPublishError("account_session_rejected", message, 409) from exc
+        except VideoPublishError:
+            raise
         except Exception:
             raise VideoPublishError("workbench_unavailable", "平台创作工作台暂时无法打开，请稍后重试。", 409) from None
         return {"message": f"已打开{_PLATFORM_BY_ID[platform_id]['name']}创作工作台。"}
+
+    def _account_workbench_executable_path(self, platform_id: str) -> str | None:
+        if platform_id != "wechat_channels":
+            return None
+        raw_project = self.adapter.configured_project_path()
+        if not raw_project:
+            raise VideoPublishError("sau_path_invalid", "请先配置 social-auto-upload 项目目录。", 409)
+        project_path = Path(raw_project).expanduser()
+        if _has_reparse_point(project_path):
+            raise VideoPublishError("sau_path_invalid", "SAU 项目目录不可用，请检查账号管理配置。", 409)
+        project = project_path.resolve(strict=True)
+        executable = _configured_chrome_executable(project)
+        if executable is None:
+            local_app_data = os.environ.get("LOCALAPPDATA")
+            if not local_app_data:
+                return None
+            executable = Path(local_app_data) / "ms-playwright/chromium-1208/chrome-win64/chrome.exe"
+        return str(executable) if executable.is_file() else None
 
     def _load_account_workbench_state(self, account: dict[str, Any]) -> dict[str, Any]:
         platform_id = str(account["platform_id"])

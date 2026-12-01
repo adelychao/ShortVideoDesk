@@ -31,7 +31,6 @@ from ..models import AssetRecord, ArtifactRecord, ImportedMedia, MediaRecoverySu
 from ..repository import TaskRepository, _asset_from_row
 
 
-MAX_SOFT_LIMIT_BYTES = 2 * 1024**3
 CHUNK_SIZE = 1024 * 1024
 _ALLOWED_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm", ".mp3", ".m4a", ".wav"}
 _VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".webm"}
@@ -48,22 +47,15 @@ def import_media(
     root: Path,
     task_id: str,
     *,
-    confirm_over_limit: bool = False,
     database: Database | None = None,
     progress_callback: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
     publication_guard: ContextManager[object] | None = None,
     expected_sha256: str | None = None,
 ) -> ImportedMedia:
-    """Copy and register a user-selected local media file without moving it.
-
-    Files larger than the 2 GiB soft limit require an explicit
-    ``confirm_over_limit=True`` from the caller after user confirmation.
-    """
+    """Copy and register a user-selected local media file without moving it."""
     if not isinstance(task_id, str) or not task_id.strip():
         raise ValueError("task_id must be a non-empty string")
-    if not isinstance(confirm_over_limit, bool):
-        raise TypeError("confirm_over_limit must be a boolean")
     if expected_sha256 is not None and not _SHA256_PATTERN.fullmatch(expected_sha256):
         raise ValueError("expected sha256 is invalid")
 
@@ -106,7 +98,6 @@ def import_media(
             resolved_source,
             resolved_root,
             publication_id,
-            confirm_over_limit=confirm_over_limit,
             progress_callback=progress_callback,
             cancel_check=cancel_check,
         )
@@ -316,7 +307,6 @@ def _copy_and_hash(
     root: Path,
     publication_id: str,
     *,
-    confirm_over_limit: bool,
     progress_callback: Callable[[float, str], None] | None = None,
     cancel_check: Callable[[], None] | None = None,
 ) -> tuple[Path, str, int]:
@@ -335,10 +325,6 @@ def _copy_and_hash(
                 raise ValueError("import source must be a regular file")
             if before.st_size <= 0:
                 raise ValueError("import source is empty")
-            if before.st_size > MAX_SOFT_LIMIT_BYTES and not confirm_over_limit:
-                raise ValueError(
-                    "media exceeds the 2 GB soft limit; confirm the import before retrying"
-                )
             staged_path = root / f".workbench-import-{publication_id}.tmp"
             _assert_contained(staged_path, root)
             with staged_path.open("xb") as output_stream:

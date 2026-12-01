@@ -629,12 +629,11 @@ export const api = {
     return `${API_BASE}/articles/${encodeURIComponent(articleId)}/cover`
   },
 
-  uploadMedia(file: File, confirmOverLimit: boolean, onProgress: (percent: number) => void): Promise<UploadReceipt> {
+  uploadMedia(file: File, onProgress: (percent: number) => void): Promise<UploadReceipt> {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest()
       const form = new FormData()
       form.set('file', file)
-      form.set('confirm_over_limit', String(confirmOverLimit))
       xhr.open('POST', `${API_BASE}/uploads`)
       xhr.withCredentials = true
       xhr.responseType = 'json'
@@ -668,10 +667,10 @@ export const api = {
     return request('/video-publish/local-sources/select', { method: 'POST', body: '{}' })
   },
 
-  selectCollectionMedia(confirmOverLimit: boolean): Promise<CollectionMediaSelectResult> {
+  selectCollectionMedia(): Promise<CollectionMediaSelectResult> {
     return request('/collection/local-media/select', {
       method: 'POST',
-      body: JSON.stringify({ confirm_over_limit: confirmOverLimit }),
+      body: '{}',
     })
   },
 
@@ -722,6 +721,7 @@ export const api = {
       script_style_ids: input.scriptStyleIds ?? [],
       allow_first_frame: input.allowFirstFrame,
       comment_sort_order: input.commentSortOrder ?? 'likes_desc',
+      include_comment_replies: input.includeCommentReplies ?? false,
       comment_analysis_options: input.commentAnalysisOptions,
       transcription_mode: input.transcriptionMode ?? 'cloud',
       ocr_mode: input.ocrMode ?? 'cloud',
@@ -1006,6 +1006,17 @@ export const api = {
     )
   },
 
+  reconfigureCommentCollection(
+    taskId: string,
+    stepId: string,
+    input: { sort_order: 'likes_desc' | 'time_desc' | 'time_asc'; include_replies: boolean; reanalyze_comments: boolean },
+  ): Promise<TaskDetail> {
+    return request<TaskDetail>(
+      `/tasks/${encodeURIComponent(taskId)}/steps/${encodeURIComponent(stepId)}/reconfigure-comments`,
+      { method: 'POST', body: JSON.stringify(input) },
+    )
+  },
+
   cancelTask(taskId: string): Promise<TaskDetail> {
     return request<TaskDetail>(`/tasks/${encodeURIComponent(taskId)}/cancel`, {
       method: 'POST',
@@ -1032,7 +1043,7 @@ export const api = {
     const value = await request<LocalDoubaoStatus>('/local-doubao/status')
     if (!value || !['ready', 'not_installed', 'unsupported', 'not_logged_in', 'login_unknown'].includes(value.status)
       || !(value.version === null || typeof value.version === 'string') || typeof value.message !== 'string') {
-      throw new ApiError(502, '本机服务版本不匹配或豆包 CLI 状态数据无效，请重启工作台。')
+      throw new ApiError(502, '本机服务版本不匹配或豆包状态数据无效，请重启工作台。')
     }
     return value
   },
@@ -1057,7 +1068,7 @@ export const api = {
     })
     if (!value || !['ready', 'not_installed', 'unsupported', 'not_logged_in', 'login_unknown'].includes(value.status)
       || !(value.version === null || typeof value.version === 'string') || typeof value.message !== 'string') {
-      throw new ApiError(502, '本机服务版本不匹配或豆包 CLI 状态数据无效，请重启工作台。')
+      throw new ApiError(502, '本机服务版本不匹配或豆包状态数据无效，请重启工作台。')
     }
     return value
   },

@@ -15,7 +15,6 @@ from typing import Any
 from .database import PROJECT_ROOT
 from .steps.import_media import (
     CHUNK_SIZE,
-    MAX_SOFT_LIMIT_BYTES,
     _ALLOWED_EXTENSIONS,
     _validate_media_header,
 )
@@ -33,7 +32,6 @@ class UploadReceipt:
     size_bytes: int
     sha256: str
     detected_media_type: str
-    confirmed_over_limit: bool
     path: Path
 
     def to_payload(self) -> dict[str, object]:
@@ -62,19 +60,10 @@ def clean_upload_filename(value: object) -> tuple[str, str]:
     return f"{stem}{extension}", extension
 
 
-async def save_upload(upload_file: Any, *, confirm_over_limit: bool) -> UploadReceipt:
+async def save_upload(upload_file: Any) -> UploadReceipt:
     """Stream a multipart upload to disk while calculating its digest."""
     filename, extension = clean_upload_filename(getattr(upload_file, "filename", None))
-    if not isinstance(confirm_over_limit, bool):
-        raise UploadError("大文件确认状态无效。")
     reported_size = getattr(upload_file, "size", None)
-    if (
-        isinstance(reported_size, int)
-        and not isinstance(reported_size, bool)
-        and reported_size > MAX_SOFT_LIMIT_BYTES
-        and not confirm_over_limit
-    ):
-        raise UploadError("文件超过 2 GB 软上限，请确认后重新上传。")
     root = _prepare_upload_root()
     upload_id = secrets.token_hex(16)
     directory = root / upload_id
@@ -90,8 +79,6 @@ async def save_upload(upload_file: Any, *, confirm_over_limit: bool) -> UploadRe
                 if not chunk:
                     break
                 size_bytes += len(chunk)
-                if size_bytes > MAX_SOFT_LIMIT_BYTES and not confirm_over_limit:
-                    raise UploadError("文件超过 2 GB 软上限，请确认后重新上传。")
                 output.write(chunk)
                 digest.update(chunk)
             output.flush()
@@ -110,7 +97,6 @@ async def save_upload(upload_file: Any, *, confirm_over_limit: bool) -> UploadRe
             "size_bytes": size_bytes,
             "sha256": digest.hexdigest(),
             "detected_media_type": detected_media_type,
-            "confirmed_over_limit": confirm_over_limit,
             "extension": extension,
         }
         receipt_path = directory / "receipt.json"
@@ -128,7 +114,6 @@ async def save_upload(upload_file: Any, *, confirm_over_limit: bool) -> UploadRe
             size_bytes=size_bytes,
             sha256=digest.hexdigest(),
             detected_media_type=detected_media_type,
-            confirmed_over_limit=confirm_over_limit,
             path=target.resolve(strict=True),
         )
     except BaseException:
@@ -140,7 +125,6 @@ async def save_upload_from_path(
     source: Path,
     *,
     filename: str,
-    confirm_over_limit: bool,
 ) -> UploadReceipt:
     """Copy a previously validated managed file into ordinary upload staging."""
     import asyncio
@@ -162,7 +146,7 @@ async def save_upload_from_path(
             async def read(self, size: int = -1) -> bytes:
                 return await asyncio.to_thread(stream.read, size)
 
-        receipt = await save_upload(_PathReader(), confirm_over_limit=confirm_over_limit)
+        receipt = await save_upload(_PathReader())
         after = os.fstat(stream.fileno())
     if (
         after.st_size != before.st_size
@@ -200,7 +184,7 @@ def get_upload(upload_id: str, *, verify_hash: bool = True) -> UploadReceipt:
     size_bytes = data.get("size_bytes")
     digest = data.get("sha256")
     media_type = data.get("detected_media_type")
-    confirmed = data.get("confirmed_over_limit")
+    # 历史 receipt.json 可能带已废弃的 confirmed_over_limit 键，读取时直接忽略。
     if (
         filename != data.get("filename")
         or data.get("extension") != extension
@@ -210,9 +194,7 @@ def get_upload(upload_id: str, *, verify_hash: bool = True) -> UploadReceipt:
         or not isinstance(digest, str)
         or not re.fullmatch(r"[0-9a-f]{64}", digest)
         or media_type not in {"video", "audio"}
-        or not isinstance(confirmed, bool)
         or media_type != ("video" if extension in {".mp4", ".mov", ".mkv", ".webm"} else "audio")
-        or (size_bytes > MAX_SOFT_LIMIT_BYTES and not confirmed)
     ):
         raise UploadError("上传凭据无效或已过期，请重新选择文件。")
     media_path = directory / f"media{extension}"
@@ -229,7 +211,6 @@ def get_upload(upload_id: str, *, verify_hash: bool = True) -> UploadReceipt:
         size_bytes=size_bytes,
         sha256=digest,
         detected_media_type=media_type,
-        confirmed_over_limit=confirmed,
         path=media_path.resolve(strict=True),
     )
 

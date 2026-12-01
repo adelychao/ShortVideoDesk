@@ -201,7 +201,7 @@ async function regenerateFromSelection(): Promise<void> {
     referencePaths.length ? `关联参考 Markdown：${referencePaths.join('、')}` : '所选模板未关联参考 Markdown',
     ...(commentIds.length ? [`单独选择的精选评论：${commentIds.length} 条`] : []),
   ]
-  const destination = textAiExecution.value === 'doubao_cli' ? '豆包 CLI（本机登录的豆包账号）' : '本机当前配置的文本模型'
+  const destination = textAiExecution.value === 'doubao_cli' ? '豆包（本机账号）' : '本机当前配置的文本模型'
   const details = `本次会将以下材料发送给${destination}：\n${materials.map((item) => `• ${item}`).join('\n')}\n\n模板和参考文档仅定义表达风格；新稿事实以最终转写文案为准。提交时会保存本次提示词和参考 Markdown 快照。${textAiExecution.value === 'doubao_cli' ? '工作台不限制豆包账号的 Token 或费用用量，实际用量与费用未知。' : '模型费用未知。'}确认授权？`
   if (!window.confirm(details)) return
   busy.value = true

@@ -263,7 +263,7 @@ class AppConfig:
         if doubao_cli_model_id is None or (isinstance(doubao_cli_model_id, str) and not doubao_cli_model_id.strip()):
             normalized["doubao_cli_model_id"] = None
         elif not isinstance(doubao_cli_model_id, str) or not _MODEL_ID_PATTERN.fullmatch(doubao_cli_model_id.strip()):
-            raise ValueError("豆包 CLI 模型 ID 格式无效。")
+            raise ValueError("豆包模型 ID 格式无效。")
         else:
             normalized["doubao_cli_model_id"] = doubao_cli_model_id.strip()
 

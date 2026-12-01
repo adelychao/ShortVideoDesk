@@ -232,6 +232,7 @@ onBeforeUnmount(() => {
 
     <div v-if="result" class="comment-result-summary">
       <span>采集 {{ result.total }} 条<template v-if="activeQuery"> · 匹配 {{ matchedTotal }} 条</template><template v-else> · 当前匹配 {{ matchedTotal }} 条</template></span>
+      <span v-if="result.state">采集范围：{{ result.state.include_replies ? '公开主评论及楼中楼回复' : '公开主评论' }}</span>
       <span v-if="result.state">{{ result.state.status === 'running' ? '采集中' : result.state.stop_reason || '采集状态已保存' }}</span>
       <span v-if="loading" role="status">正在更新…</span>
     </div>
@@ -247,6 +248,7 @@ onBeforeUnmount(() => {
         <div class="comment-browser-row-head">
           <span class="comment-browser-number">{{ offset + index + 1 }}</span>
           <span>点赞 {{ item.like_count ?? '未提供' }}</span>
+          <span v-if="item.parent_id" class="comment-reply-badge" :title="`上级评论 ID：${item.parent_id}`">楼中楼回复</span>
           <template v-if="variant === 'tab'"><strong>{{ item.author || '未提供作者' }}</strong><time>{{ formatTime(item.created_at) }}</time></template>
         </div>
         <p class="comment-browser-text">{{ expanded[item.platform_comment_id] ?? item.text }}</p>
@@ -291,6 +293,7 @@ onBeforeUnmount(() => {
 .comment-browser-row-head strong { color: var(--text-primary); font-weight: 500; }
 .comment-browser-row-head time { margin-left: auto; }
 .comment-browser-number { display: inline-grid; place-items: center; width: 1.65rem; min-width: 1.65rem; height: 1.45rem; border-radius: 4px; background: var(--paper-2); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.comment-reply-badge { padding: 2px 6px; border-radius: 4px; background: var(--pine-soft); color: var(--pine); }
 .comment-browser-text { margin: .45rem 0 0; max-width: 100%; color: var(--text-primary); white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.55; }
 .comment-expand { margin-top: .3rem; font-size: var(--fs-caption); }
 .comment-expanded-meta { margin-top: .35rem; color: var(--text-secondary); font-size: var(--fs-caption); }

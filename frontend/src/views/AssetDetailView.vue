@@ -109,6 +109,7 @@ const taskFolderBusy = ref(false)
 const taskFolderMessage = ref('')
 const selectedReviewedTranscriptId = ref('')
 const selectedCommentIds = ref<string[]>([])
+const commentBrowserRefreshKey = ref(0)
 const videoNotesBusy = ref(false)
 const videoNotesMessage = ref('')
 const selectedVaultArtifact = ref('')
@@ -688,7 +689,7 @@ function modelRunOutcomeSummary(runs: TaskDetail['model_runs']): string {
 
 function modelRunProviderLabel(providerId: string): string {
   const labels: Record<string, string> = {
-    doubao_cli: '豆包 CLI', deepseek: 'DeepSeek', zhipu: '智谱 AI',
+    doubao_cli: '豆包', deepseek: 'DeepSeek', zhipu: '智谱 AI',
   }
   return labels[providerId] ?? '模型服务'
 }
@@ -721,12 +722,12 @@ function modelRunErrorMessage(run: TaskDetail['model_runs'][number]): string | n
     provider_timeout: '请求超时，无法确认服务端是否完成处理。',
     provider_network_error: '无法连接模型服务，请检查网络后再试。',
     invalid_provider_response: '模型服务返回了无法识别的结果。',
-    doubao_cli_not_installed: '未检测到可运行的豆包 CLI。',
-    doubao_cli_unsupported: '当前豆包 CLI 版本不受支持。',
-    doubao_not_logged_in: '豆包 CLI 尚未登录或登录已失效。',
+    doubao_cli_not_installed: '未检测到可运行的豆包。',
+    doubao_cli_unsupported: '当前豆包版本不受支持。',
+    doubao_not_logged_in: '豆包尚未登录或登录已失效。',
     doubao_model_unavailable: '所选豆包模型不属于当前登录账号。',
-    doubao_cli_busy: '豆包 CLI 正忙，请稍后再试。',
-    doubao_interaction_required: '豆包 CLI 请求人工确认，本步骤已停止。',
+    doubao_cli_busy: '豆包正忙，请稍后再试。',
+    doubao_interaction_required: '豆包请求人工确认，本步骤已停止。',
     model_call_failed: '模型调用未完成，可在技术信息中查看错误分类。',
     provider_error: '模型服务未能完成本次调用。',
     cancelled: '本次模型调用已取消。',
@@ -893,6 +894,7 @@ async function loadTask(initial = true): Promise<void> {
     const result = await api.getTask(id)
     if (sequence !== requestSequence || id !== taskId.value) return
     detail.value = result
+    commentState.value = result.comment_state ?? null
     void openQueryArtifactIfRequested()
     schedulePoll()
   } catch (cause) {
@@ -1029,6 +1031,30 @@ async function authorizeCommentAnalysis(stepId: string, artifactId: string): Pro
     const result = await api.getTask(id)
     if (sequence !== requestSequence || id !== taskId.value) return
     detail.value = result
+    schedulePoll()
+  } catch (cause) {
+    if (sequence === requestSequence && id === taskId.value) actionError.value = safeError(cause)
+  } finally {
+    if (sequence === requestSequence && id === taskId.value) actionBusy.value = false
+  }
+}
+
+async function reconfigureComments(
+  stepId: string,
+  settings: { sort_order: 'likes_desc' | 'time_desc' | 'time_asc'; include_replies: boolean; reanalyze_comments: boolean },
+): Promise<void> {
+  if (!detail.value || actionBusy.value) return
+  const id = detail.value.task.id
+  const sequence = ++requestSequence
+  if (pollTimer) clearTimeout(pollTimer)
+  actionBusy.value = true
+  actionError.value = ''
+  try {
+    const result = await api.reconfigureCommentCollection(id, stepId, settings)
+    if (sequence !== requestSequence || id !== taskId.value) return
+    detail.value = result
+    commentState.value = result.comment_state ?? null
+    commentBrowserRefreshKey.value++
     schedulePoll()
   } catch (cause) {
     if (sequence === requestSequence && id === taskId.value) actionError.value = safeError(cause)
@@ -1608,7 +1634,7 @@ onBeforeUnmount(pauseTab)
           <p v-if="taskActive" class="task-progress-help">{{ taskProgressHelp }}</p>
         </div>
         <div id="task-steps" class="task-step-disclosure" :hidden="!stepDetailsExpanded">
-          <TaskSteps :task="detail.task" :artifacts="detail.artifacts" :consents="detail.consents" :model-runs="detail.model_runs" :text-ai-execution="detail.text_ai_execution" :knowledge-card-execution="detail.knowledge_card_execution" :transcription-config="detail.transcription_config" :comment-state="commentState" :busy="actionBusy" @retry="retryStep" @skip="skipStep" @reauthorize-comments="authorizeCommentAnalysis" @view-model-runs="showModelRuns" />
+          <TaskSteps :task="detail.task" :artifacts="detail.artifacts" :consents="detail.consents" :model-runs="detail.model_runs" :text-ai-execution="detail.text_ai_execution" :knowledge-card-execution="detail.knowledge_card_execution" :transcription-config="detail.transcription_config" :comment-state="commentState" :busy="actionBusy" @retry="retryStep" @skip="skipStep" @reauthorize-comments="authorizeCommentAnalysis" @reconfigure-comments="reconfigureComments" @view-model-runs="showModelRuns" />
           <details v-if="detail.model_runs.length" ref="modelRunDisclosure" class="model-run-disclosure">
             <summary id="model-runs-title">模型调用记录 · {{ modelRunOverview }}</summary>
             <p class="model-run-note">只显示服务商已返回的用量数据；实际费用请以服务商账单为准。</p>
@@ -1872,7 +1898,7 @@ onBeforeUnmount(pauseTab)
 
           <div id="detail-panel-comments" v-show="activeDetailTab === 'comments'" class="detail-tab-stack" role="tabpanel" aria-labelledby="detail-tab-comments" tabindex="0">
             <CommentInsights v-if="detail.task.steps.some((step) => step.kind === 'comments') || hasCommentAnalysis" :task-id="detail.task.id" :transcript-artifact-id="scriptTranscriptSource?.id ?? ''" :source-url="commentSourceUrl" :active="activeDetailTab === 'comments'" :has-analysis="hasCommentAnalysis" :analysis-revision="commentAnalysisRevision" :analysis-step="commentAnalysisStep" :clock-now="taskDurationNow" :task-status="detail.task.status" :text-ai-execution="detail.text_ai_execution" :collected-count="collectedCommentCount" :comment-state="commentState" :busy="actionBusy" @update:selected-comment-ids="selectedCommentIds = $event" @merged="loadTask(false)" @start-analysis="startCommentAnalysis" @retry-analysis="retryStep" @open-scripts="activeDetailTab = 'scripts'">
-              <template #raw-comments="{ active }"><CommentList :task-id="detail.task.id" :active="active" @update:state="commentState = $event" /></template>
+              <template #raw-comments="{ active }"><CommentList :key="commentBrowserRefreshKey" :task-id="detail.task.id" :active="active" @update:state="commentState = $event" /></template>
             </CommentInsights>
             <section v-if="!detail.task.steps.some((step) => step.kind === 'comments') && !detail.artifacts.some((artifact) => artifact.kind === 'comment_analysis_json')" class="panel panel-pad" role="status">
               <h2>本次任务没有采集评论</h2><p class="helper">创建任务时选择评论采集后，评论和精选结果会显示在这里。</p>

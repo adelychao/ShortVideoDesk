@@ -10,7 +10,7 @@ from typing import Iterator
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_DATABASE_PATH = PROJECT_ROOT / "data" / "workbench.sqlite3"
-SCHEMA_VERSION = 39
+SCHEMA_VERSION = 40
 BUSY_TIMEOUT_MS = 15_000
 
 
@@ -588,6 +588,9 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     ),
     39: (
         "ALTER TABLE tasks ADD COLUMN main_workflow_elapsed_seconds INTEGER",
+    ),
+    40: (
+        "ALTER TABLE comment_collection_state ADD COLUMN include_replies INTEGER NOT NULL DEFAULT 0 CHECK (include_replies IN (0, 1))",
     ),
 }
 

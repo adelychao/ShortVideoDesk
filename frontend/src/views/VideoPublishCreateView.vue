@@ -51,6 +51,15 @@ type PlatformOverride = {
   repostSource: '' | 'inside' | 'outside'
   visibility: '' | 'public' | 'friends' | 'private'
   allowDownload: boolean | null
+  kuaishouCreatorServiceType: string
+  kuaishouCreatorServiceAssociation: string
+  kuaishouAuthorStatement: string
+  kuaishouLocationRegion: string
+  kuaishouLocationAddress: string
+  kuaishouAllowCoShot: boolean | null
+  kuaishouAllowDownload: boolean | null
+  kuaishouShowSameCity: boolean | null
+  kuaishouVisibility: '' | 'public' | 'friends' | 'private'
   xhsOriginal: boolean
   xhsDeclaration: '' | 'fiction' | 'ai' | 'advertising' | 'self_shot' | 'repost'
   xhsRepostSource: string
@@ -589,6 +598,15 @@ function overrideFor(platformId: string): PlatformOverride {
       repostSource: '',
       visibility: '',
       allowDownload: null,
+      kuaishouCreatorServiceType: '',
+      kuaishouCreatorServiceAssociation: '',
+      kuaishouAuthorStatement: '',
+      kuaishouLocationRegion: '',
+      kuaishouLocationAddress: '',
+      kuaishouAllowCoShot: null,
+      kuaishouAllowDownload: null,
+      kuaishouShowSameCity: null,
+      kuaishouVisibility: '',
       xhsOriginal: false,
       xhsDeclaration: '',
       xhsRepostSource: '',
@@ -1418,6 +1436,15 @@ function initializeEditForm(batch: VideoPublishBatch, target: VideoPublishTarget
   } else if (platformId === 'kuaishou') {
     if (options.cover_ratio) kuaishouCoverRatio.value = options.cover_ratio
     override.collectionName = options.collection_name || ''
+    override.kuaishouCreatorServiceType = options.kuaishou_creator_service_type || ''
+    override.kuaishouCreatorServiceAssociation = options.kuaishou_creator_service_association || ''
+    override.kuaishouAuthorStatement = options.kuaishou_author_statement || ''
+    override.kuaishouLocationRegion = options.kuaishou_location_region || ''
+    override.kuaishouLocationAddress = options.kuaishou_location_address || ''
+    override.kuaishouAllowCoShot = typeof options.kuaishou_allow_co_shot === 'boolean' ? options.kuaishou_allow_co_shot : null
+    override.kuaishouAllowDownload = typeof options.kuaishou_allow_download === 'boolean' ? options.kuaishou_allow_download : null
+    override.kuaishouShowSameCity = typeof options.kuaishou_show_same_city === 'boolean' ? options.kuaishou_show_same_city : null
+    override.kuaishouVisibility = options.kuaishou_visibility || ''
   } else if (platformId === 'wechat_channels') {
     override.shortTitle = options.short_title || ''
     override.saveAsDraft = Boolean(options.save_as_draft)
@@ -1766,6 +1793,11 @@ function validateDraft(): string | null {
   if (description.value.length > 1000) return '视频简介不能超过 1000 个字符。'
   if (selectedAccounts.value.length === 0) return '请至少选择一个已经连接的平台账号。'
   if (selectedAccounts.value.length > 20) return '一次最多选择 20 个发布账号。'
+  if (selectedPlatforms.value.includes('kuaishou')) {
+    const kuaishou = overrideFor('kuaishou')
+    if (Boolean(kuaishou.kuaishouLocationRegion.trim()) !== Boolean(kuaishou.kuaishouLocationAddress.trim())) return '快手地点设置需要同时填写所在地区和详细地址。'
+    if (kuaishou.kuaishouCreatorServiceAssociation.trim() && !kuaishou.kuaishouCreatorServiceType.trim()) return '填写快手关联服务或权益前，请先填写作者服务类型。'
+  }
   const unverifiedDouyinCollection = selectedAccounts.value.find(account => account.platform_id === 'douyin' && douyinCollectionSelections[account.id] && (!douyinCollectionLoaded[account.id] || !douyinCollections[account.id]?.includes(douyinCollectionSelections[account.id])))
   if (unverifiedDouyinCollection) return `请重新读取抖音账号「${videoAccountName(unverifiedDouyinCollection)}」的合集列表，并选择当前仍有效的合集。`
   const unverifiedWechatCollection = selectedAccounts.value.find(account => account.platform_id === 'wechat_channels' && wechatCollectionSelections[account.id] && (!wechatCollectionLoaded[account.id] || !wechatCollections[account.id]?.includes(wechatCollectionSelections[account.id])))
@@ -2152,6 +2184,15 @@ function optionsFor(platformId: string, accountId: string): {
   xhs_location_id?: string
   xhs_location_address?: string
   allow_download?: boolean
+  kuaishou_creator_service_type?: string
+  kuaishou_creator_service_association?: string
+  kuaishou_author_statement?: string
+  kuaishou_location_region?: string
+  kuaishou_location_address?: string
+  kuaishou_allow_co_shot?: boolean
+  kuaishou_allow_download?: boolean
+  kuaishou_show_same_city?: boolean
+  kuaishou_visibility?: 'public' | 'friends' | 'private'
   cover_upload_id?: string
   cover_portrait_upload_id?: string
   cover_landscape_upload_id?: string
@@ -2205,6 +2246,15 @@ function optionsFor(platformId: string, accountId: string): {
     xhs_location_id?: string
     xhs_location_address?: string
     allow_download?: boolean
+  kuaishou_creator_service_type?: string
+  kuaishou_creator_service_association?: string
+  kuaishou_author_statement?: string
+  kuaishou_location_region?: string
+  kuaishou_location_address?: string
+  kuaishou_allow_co_shot?: boolean
+  kuaishou_allow_download?: boolean
+  kuaishou_show_same_city?: boolean
+  kuaishou_visibility?: 'public' | 'friends' | 'private'
     cover_upload_id?: string
     cover_portrait_upload_id?: string
     cover_landscape_upload_id?: string
@@ -2246,6 +2296,22 @@ function optionsFor(platformId: string, accountId: string): {
   }
   if (platformId === 'kuaishou') {
     if (override.collectionName.trim()) options.collection_name = override.collectionName.trim()
+    if (override.kuaishouCreatorServiceType.trim()) options.kuaishou_creator_service_type = override.kuaishouCreatorServiceType.trim()
+    if (override.kuaishouCreatorServiceAssociation.trim()) options.kuaishou_creator_service_association = override.kuaishouCreatorServiceAssociation.trim()
+    if (override.kuaishouAuthorStatement.trim()) options.kuaishou_author_statement = override.kuaishouAuthorStatement.trim()
+    const region = override.kuaishouLocationRegion.trim()
+    const address = override.kuaishouLocationAddress.trim()
+    if (region || address) {
+      if (!region || !address) {
+        throw new Error('快手地点设置需要同时填写所在地区和详细地址。')
+      }
+      options.kuaishou_location_region = region
+      options.kuaishou_location_address = address
+    }
+    if (override.kuaishouAllowCoShot !== null) options.kuaishou_allow_co_shot = override.kuaishouAllowCoShot
+    if (override.kuaishouAllowDownload !== null) options.kuaishou_allow_download = override.kuaishouAllowDownload
+    if (override.kuaishouShowSameCity !== null) options.kuaishou_show_same_city = override.kuaishouShowSameCity
+    if (override.kuaishouVisibility) options.kuaishou_visibility = override.kuaishouVisibility
   }
   if (platformId === 'douyin' && douyinCollectionSelections[accountId]) {
     options.collection_name = douyinCollectionSelections[accountId]
@@ -2733,7 +2799,7 @@ onBeforeUnmount(() => {
           <p v-if="!activePlatform.login_available && !platformAccounts(activePlatform.id).some(account => account.status === 'connected') && platformAccounts(activePlatform.id).length > 0" class="video-platform-description" role="status">当前版本暂不支持添加或重新登录该平台账号。</p>
         </div>
 
-        <div class="video-platform-accounts-scroll">
+        <div :key="`${activePlatform.id}-${platformPanelActive(activePlatform.id)}`" class="video-platform-content-scroll">
           <section class="video-settings-section" aria-labelledby="video-platform-accounts-heading">
             <div class="video-settings-section-heading"><h3 id="video-platform-accounts-heading">发布账号</h3><span>{{ platformSelectionCount(activePlatform.id) }} / {{ platformAccounts(activePlatform.id).length }} 个已选</span></div>
             <div v-if="renderAccountCards.length" class="video-account-list">
@@ -2773,9 +2839,6 @@ onBeforeUnmount(() => {
               <ElButton class="button button-secondary button-small" native-type="button" :disabled="!sau?.configured || !!accountBusy || !activePlatform.login_available" @click="addAccount(activePlatform.id)">添加账号并登录</ElButton>
             </ElEmpty>
           </section>
-        </div>
-
-        <div :key="`${activePlatform.id}-${platformPanelActive(activePlatform.id)}`" class="video-platform-settings-scroll">
           <section v-if="platformPanelActive(activePlatform.id)" class="video-settings-section video-platform-tuning" aria-labelledby="video-platform-fields-heading">
             <div class="video-settings-section-heading"><h3 id="video-platform-fields-heading">{{ activePlatform.name }}发布设置</h3><span>仅作用于当前平台</span></div>
             <section class="video-platform-cover-settings" :aria-labelledby="`video-${activePlatform.id}-cover-heading`">
@@ -2966,7 +3029,7 @@ onBeforeUnmount(() => {
                 <span>添加到合集</span>
                 <div v-for="account in selectedAccounts.filter(item => item.platform_id === 'wechat_channels')" :key="account.id" class="video-poi-account">
                   <small v-if="selectedAccounts.filter(item => item.platform_id === 'wechat_channels').length > 1" class="douyin-account-name">{{ videoAccountName(account) }}</small>
-                  <ElSelect v-model="wechatCollectionSelections[account.id]" class="input douyin-input" filterable clearable :aria-label="`${videoAccountName(account)} 的视频号合集`" :disabled="wechatCollectionBusy[account.id] || !wechatCollectionLoaded[account.id] || !!wechatCollectionErrors[account.id]" :placeholder="wechatCollectionBusy[account.id] ? '正在读取视频号合集…' : '请选择合集或留空'">
+                  <ElSelect v-model="wechatCollectionSelections[account.id]" class="input" :aria-label="`${videoAccountName(account)} 的视频号合集`" :disabled="wechatCollectionBusy[account.id] || !wechatCollectionLoaded[account.id] || !!wechatCollectionErrors[account.id]" :placeholder="wechatCollectionBusy[account.id] ? '正在读取视频号合集…' : '请选择合集或留空'">
                     <ElOption value="" label="不添加合集" />
                     <ElOption v-for="collection in wechatCollections[account.id] || []" :key="collection" :value="collection" :label="collection" />
                   </ElSelect>
@@ -2993,11 +3056,63 @@ onBeforeUnmount(() => {
               <ElCheckbox v-model="overrideFor(activePlatform.id).saveAsDraft" class="video-override-checkbox">保存为草稿</ElCheckbox>
               <p v-if="overrideFor(activePlatform.id).saveAsDraft" class="video-platform-inherit-note">该账号的作品将保存至视频号草稿箱，不会立即发布；草稿模式不能与定时发布同时使用。</p>
             </template>
-            <label v-if="activePlatform.id === 'kuaishou'" class="video-form-field">
-              <span>添加到合集</span>
-              <ElInput v-model="overrideFor(activePlatform.id).collectionName" class="input" maxlength="100" placeholder="可选；填写该账号中已存在的合集名称" />
-              <small>合集不存在或账号暂不支持时，发布器会跳过归集并继续发布。</small>
-            </label>
+            <template v-if="activePlatform.id === 'kuaishou'">
+              <label class="video-form-field">
+                <span>作者服务类型</span>
+                <ElInput v-model="overrideFor('kuaishou').kuaishouCreatorServiceType" class="input" placeholder="可选；按快手账号下拉选项原样填写" />
+              </label>
+              <label class="video-form-field">
+                <span>关联服务或权益</span>
+                <ElInput v-model="overrideFor('kuaishou').kuaishouCreatorServiceAssociation" class="input" placeholder="可选；按该账号展示的关联选项原样填写" />
+              </label>
+              <label class="video-form-field">
+                <span>作者声明</span>
+                <ElInput v-model="overrideFor('kuaishou').kuaishouAuthorStatement" class="input" placeholder="可选；填写快手表单中的补充说明选项" />
+              </label>
+              <label class="video-form-field">
+                <span>添加地点 · 所在地区</span>
+                <ElInput v-model="overrideFor('kuaishou').kuaishouLocationRegion" class="input" placeholder="可选；按快手地区候选项原样填写" />
+              </label>
+              <label class="video-form-field">
+                <span>添加地点 · 详细地址</span>
+                <ElInput v-model="overrideFor('kuaishou').kuaishouLocationAddress" class="input" placeholder="请填写视频详细地址" />
+                <small>地区和详细地址须一起填写；发布前会在快手当前账号表单中核对选项。</small>
+              </label>
+              <label class="video-form-field">
+                <span>允许别人跟我拍同框</span>
+                <ElSelect v-model="overrideFor('kuaishou').kuaishouAllowCoShot" class="input" clearable placeholder="沿用快手默认设置">
+                  <ElOption label="允许" :value="true" />
+                  <ElOption label="不允许" :value="false" />
+                </ElSelect>
+              </label>
+              <label class="video-form-field">
+                <span>允许下载此作品</span>
+                <ElSelect v-model="overrideFor('kuaishou').kuaishouAllowDownload" class="input" clearable placeholder="沿用快手默认设置">
+                  <ElOption label="允许" :value="true" />
+                  <ElOption label="不允许" :value="false" />
+                </ElSelect>
+              </label>
+              <label class="video-form-field">
+                <span>作品展示在同城页</span>
+                <ElSelect v-model="overrideFor('kuaishou').kuaishouShowSameCity" class="input" clearable placeholder="沿用快手默认设置">
+                  <ElOption label="展示" :value="true" />
+                  <ElOption label="不展示" :value="false" />
+                </ElSelect>
+              </label>
+              <label class="video-form-field">
+                <span>查看权限</span>
+                <ElSelect v-model="overrideFor('kuaishou').kuaishouVisibility" class="input" clearable placeholder="沿用快手默认设置">
+                  <ElOption label="所有人可见" value="public" />
+                  <ElOption label="好友可见" value="friends" />
+                  <ElOption label="仅自己可见" value="private" />
+                </ElSelect>
+              </label>
+              <label class="video-form-field">
+                <span>添加到合集</span>
+                <ElInput v-model="overrideFor('kuaishou').collectionName" class="input" maxlength="100" placeholder="可选；填写该账号中已存在的合集名称" />
+                <small>快手账号选项按官方发布表单中的文字精确匹配。</small>
+              </label>
+            </template>
             <label v-if="activePlatform.id === 'baijiahao'" class="video-form-field">
               <span>创作声明 <b>*</b></span>
               <ElSelect v-model="overrideFor('baijiahao').declaration" class="input" required>
@@ -3077,7 +3192,10 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.video-create-page { display: grid; gap: 14px; min-width: 0; padding-bottom: 82px; }
+:global(.main-area.is-video-publish-create) { display: grid; grid-template-rows: auto auto minmax(0, 1fr); height: 100vh; height: 100dvh; min-height: 0; overflow: hidden; }
+:global(.main-area.is-video-publish-create .content) { display: flex; height: 100%; min-height: 0; flex-direction: column; overflow: hidden; padding: 14px clamp(22px, 4.3vw, 64px) 12px; }
+:global(.main-area.is-video-publish-create .runtime-version-warning) { flex: 0 0 auto; }
+.video-create-page { display: flex; flex: 1 1 auto; min-width: 0; min-height: 0; flex-direction: column; gap: 14px; padding-bottom: 0; }
 .video-setup-card { display: grid; grid-template-columns: auto minmax(200px, 1fr) minmax(300px, .9fr); align-items: center; gap: 12px; padding: 14px; border: 1px solid #d9e4d9; border-radius: 13px; background: #f6faf5; }
 .video-setup-icon { display: grid; width: 36px; height: 36px; place-items: center; border-radius: 10px; background: #e4eee3; color: var(--pine); font-size: 17px; }
 .video-setup-copy strong { color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-semibold); }
@@ -3087,9 +3205,9 @@ onBeforeUnmount(() => {
 .video-setup-input-row .input { width: 100%; min-height: 38px; font-size: var(--fs-body); }
 .video-setup-card > small { grid-column: 2 / -1; color: var(--muted); font-size: var(--fs-caption); }
 .video-loading { padding: 24px; color: var(--muted); }
-.video-create-workspace { display: grid; grid-template-columns: minmax(320px, .95fr) 190px minmax(380px, 1.1fr); height: min(820px, calc(100vh - 185px)); min-height: 560px; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); box-shadow: 0 3px 16px rgb(24 39 75 / 5%); }
+.video-create-workspace { display: grid; flex: 1 1 0; grid-template-columns: minmax(320px, .95fr) 190px minmax(380px, 1.1fr); height: auto; min-height: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); box-shadow: 0 3px 16px rgb(24 39 75 / 5%); }
 .video-create-page.is-upload-entry { padding-bottom: 0; }
-.video-create-workspace.is-upload-entry { grid-template-columns: minmax(0, 1fr); height: min(820px, calc(100vh - 185px)); min-height: 440px; overflow: visible; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
+.video-create-workspace.is-upload-entry { grid-template-columns: minmax(0, 1fr); height: auto; min-height: 0; overflow: visible; border: 0; border-radius: 0; background: transparent; box-shadow: none; }
 .video-create-workspace.is-upload-entry .video-compose-column { display: block; height: 100%; overflow: visible; padding: 0; border: 0; background: transparent; }
 .video-create-workspace.is-upload-entry .video-compose-card { min-height: 100%; padding: 20px; border: 1px solid var(--line); border-radius: 12px; background: var(--paper); box-shadow: 0 3px 16px rgb(24 39 75 / 5%); }
 .video-create-workspace.is-upload-entry .video-section-heading { margin-bottom: 18px; }
@@ -3098,7 +3216,7 @@ onBeforeUnmount(() => {
 .video-create-workspace.is-upload-entry .video-selected-media > button { width: min(280px, 100%); margin-left: 0; }
 .video-platform-loading { grid-column: 2 / -1; display: grid; min-height: 220px; place-items: center; }
 .video-compose-column, .video-platform-rail, .video-platform-settings { min-width: 0; min-height: 0; }
-.video-compose-column { display: grid; align-content: start; gap: 12px; height: 100%; overflow: auto; padding: 14px; border-right: 1px solid var(--line); background: #fff; }
+.video-compose-column { display: grid; align-content: start; gap: 12px; height: 100%; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; padding: 14px; border-right: 1px solid var(--line); background: #fff; }
 .video-compose-card { min-width: 0; padding: 3px 2px 14px; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: transparent; box-shadow: none; }
 .video-compose-card:last-child { border-bottom: 0; }
 .video-section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; margin-bottom: 15px; }
@@ -3189,7 +3307,7 @@ onBeforeUnmount(() => {
 .video-datetime-input { cursor: pointer; }
 .platform-schedule-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 .platform-schedule-hint .text-button { font-size: var(--fs-body-sm); }
-.video-platform-rail { display: flex; flex-direction: column; overflow: auto; border-right: 1px solid var(--line); background: #f8fafc; }
+.video-platform-rail { display: flex; flex-direction: column; overflow-x: hidden; overflow-y: auto; overscroll-behavior-y: contain; border-right: 1px solid var(--line); background: #f8fafc; }
 .video-platform-rail-heading { display: flex; align-items: center; justify-content: space-between; gap: 5px; padding: 16px 10px 11px; }
 .video-platform-rail-heading h2 { margin: 0; color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-semibold); }
 .video-platform-rail-heading > span { color: var(--muted); font-size: var(--fs-caption); white-space: nowrap; }
@@ -3207,7 +3325,7 @@ onBeforeUnmount(() => {
 .video-platform-dot { width: 7px; height: 7px; border-radius: 50%; background: #bcc5d0; }
 .video-platform-dot.is-ready { background: #31a874; }
 .video-platform-rail-hint { margin: auto 11px 12px; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: var(--fs-caption); line-height: 1.55; }
-.video-platform-settings { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); background: #fff; }
+.video-platform-settings { display: grid; grid-template-rows: auto auto minmax(0, 1fr); background: #fff; }
 .video-platform-settings-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 16px 18px 10px; }
 .video-platform-settings-title { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .video-platform-settings-title > div { display: grid; gap: 5px; min-width: 0; }
@@ -3217,8 +3335,7 @@ onBeforeUnmount(() => {
 .video-platform-settings-actions .text-button { font-size: var(--fs-caption); }
 .video-platform-meta { min-width: 0; }
 .video-platform-description { margin: 0; padding: 0 18px 12px; color: var(--muted); font-size: var(--fs-body-sm); line-height: 1.55; }
-.video-platform-accounts-scroll { min-height: 0; max-height: min(480px, 50vh); overflow: auto; padding: 0 18px; scrollbar-gutter: stable; }
-.video-platform-settings-scroll { min-height: 0; overflow: auto; padding: 0 18px 18px; }
+.video-platform-content-scroll { min-height: 0; overflow: auto; overscroll-behavior-y: contain; padding: 0 18px 18px; scrollbar-gutter: stable; }
 .video-settings-section { display: grid; gap: 10px; padding: 15px 0; border-top: 1px solid var(--line); }
 .video-settings-section-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .video-settings-section-heading h3 { margin: 0; color: var(--text-primary); font-size: var(--fs-body); font-weight: var(--fw-semibold); }
@@ -3331,7 +3448,7 @@ onBeforeUnmount(() => {
 .video-selected-summary { display: grid; gap: 3px; padding: 11px; border-radius: 9px; background: #f1f6ef; }
 .video-selected-summary strong { color: var(--pine); font-size: var(--fs-body-sm); font-weight: var(--fw-semibold); }
 .video-selected-summary span { color: var(--muted); font-size: var(--fs-caption); }
-.video-create-footer { position: fixed; right: 22px; bottom: 12px; left: calc(var(--sidebar-width) + 22px); z-index: 10; display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 14px; border: 1px solid #dcded6; border-radius: 12px; background: rgb(255 254 250 / 96%); box-shadow: 0 8px 26px rgb(32 43 38 / 12%); backdrop-filter: blur(12px); }
+.video-create-footer { position: static; z-index: 10; display: flex; flex: 0 0 auto; align-items: center; justify-content: space-between; gap: 14px; padding: 11px 14px; border: 1px solid #dcded6; border-radius: 12px; background: rgb(255 254 250 / 96%); box-shadow: 0 8px 26px rgb(32 43 38 / 12%); backdrop-filter: blur(12px); }
 .video-create-footer > div:first-child { display: grid; min-width: 0; gap: 2px; }
 .video-create-footer strong { color: var(--text-primary); font-size: var(--fs-body-sm); font-weight: var(--fw-semibold); }
 .video-create-footer span { overflow: hidden; color: var(--muted); font-size: var(--fs-caption); text-overflow: ellipsis; white-space: nowrap; }
@@ -3357,12 +3474,21 @@ onBeforeUnmount(() => {
 .video-account-dialog { width: min(460px, 100%); }
 .video-account-security-note { padding: 9px 10px; border-radius: 8px; background: #f5f5ef; color: var(--muted); font-size: var(--fs-caption); }
 .video-account-dialog > footer { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
-@media (max-width: 1200px) { .video-create-workspace { grid-template-columns: minmax(260px, .9fr) 155px minmax(310px, 1.1fr); } .video-platform-settings-scroll { padding-right: 13px; padding-left: 13px; } }
-@media (max-width: 980px) { .video-create-workspace { grid-template-columns: 1fr; height: auto; min-height: 0; overflow: visible; } .video-compose-column { height: auto; overflow: visible; border-right: 0; border-bottom: 1px solid var(--line); } .video-platform-rail { display: block; overflow-x: auto; overflow-y: hidden; border-right: 0; border-bottom: 1px solid var(--line); } .video-platform-rail-heading { padding: 10px 12px 7px; } .video-platform-list { display: flex; width: max-content; padding: 0 8px 9px; } .video-platform-tab { width: 158px; min-height: 48px; } .video-platform-rail-hint { display: none; } .video-platform-settings { min-height: 420px; } .video-platform-accounts-scroll { max-height: none; overflow: visible; padding: 0 13px; } .video-platform-settings-scroll { overflow: visible; } .video-setup-card { grid-template-columns: auto 1fr; } .video-setup-input-row { grid-column: 1 / -1; } .video-setup-card > small { grid-column: 1 / -1; } }
+@media (max-width: 1200px) { .video-create-workspace { grid-template-columns: minmax(260px, .9fr) 155px minmax(310px, 1.1fr); } .video-platform-content-scroll { padding-right: 13px; padding-left: 13px; } }
+@media (max-width: 980px) { .video-create-workspace { grid-template-columns: 1fr; height: auto; min-height: 0; overflow: visible; } .video-compose-column { height: auto; overflow: visible; border-right: 0; border-bottom: 1px solid var(--line); } .video-platform-rail { display: block; overflow-x: auto; overflow-y: hidden; border-right: 0; border-bottom: 1px solid var(--line); } .video-platform-rail-heading { padding: 10px 12px 7px; } .video-platform-list { display: flex; width: max-content; padding: 0 8px 9px; } .video-platform-tab { width: 158px; min-height: 48px; } .video-platform-rail-hint { display: none; } .video-platform-settings { min-height: 0; } .video-platform-content-scroll { overflow: visible; padding: 0 13px 18px; } .video-setup-card { grid-template-columns: auto 1fr; } .video-setup-input-row { grid-column: 1 / -1; } .video-setup-card > small { grid-column: 1 / -1; } }
 @media (max-width: 980px) { .video-platform-loading { grid-column: 1; min-height: 160px; } }
 @media (max-width: 600px) { .video-cover-grid { grid-template-columns: 1fr; } }
-@media (max-width: 600px) { .video-section-heading { flex-direction: column; } .video-platform-settings-header { align-items: flex-start; flex-direction: column; padding: 14px; } .video-platform-settings-actions { width: 100%; justify-content: space-between; } .video-platform-description { padding-right: 14px; padding-left: 14px; } .video-platform-settings-scroll { padding-right: 14px; padding-left: 14px; } .video-account-option { align-items: flex-start; flex-direction: column; padding: 7px 0; } .video-account-actions { justify-content: flex-end; align-self: flex-end; } .video-login-qr { align-items: flex-start; flex-direction: column; } .video-create-footer { right: 8px; bottom: 8px; left: 8px; align-items: stretch; flex-direction: column; } .video-create-footer-actions { align-items: stretch; flex-direction: column; } .video-create-footer-buttons { justify-content: flex-end; } .video-create-footer .button { flex: 1; } .video-create-page { padding-bottom: 120px; } }
+@media (max-width: 600px) { .video-section-heading { flex-direction: column; } .video-platform-settings-header { align-items: flex-start; flex-direction: column; padding: 14px; } .video-platform-settings-actions { width: 100%; justify-content: space-between; } .video-platform-description { padding-right: 14px; padding-left: 14px; } .video-platform-content-scroll { padding-right: 14px; padding-left: 14px; } .video-account-option { align-items: flex-start; flex-direction: column; padding: 7px 0; } .video-account-actions { justify-content: flex-end; align-self: flex-end; } .video-login-qr { align-items: flex-start; flex-direction: column; } .video-create-footer { align-items: stretch; flex-direction: column; } .video-create-footer-actions { align-items: stretch; flex-direction: column; } .video-create-footer-buttons { justify-content: flex-end; } .video-create-footer .button { flex: 1; } }
 @media (max-width: 600px) { .video-account-list { grid-template-columns: minmax(0, 1fr); } .video-account-option { padding: 0; } .video-account-actions { align-self: stretch; } }
+@media (max-width: 1120px) and (min-width: 981px) { :global(.main-area.is-video-publish-create .content) { padding-right: 16px; padding-left: 16px; } }
+@media (max-width: 980px) {
+  :global(.main-area.is-video-publish-create) { display: block; height: auto; min-height: 100vh; min-height: 100dvh; overflow: visible; }
+  :global(.main-area.is-video-publish-create .content) { display: block; height: auto; min-height: 0; overflow: visible; }
+  .video-create-page { display: grid; height: auto; min-height: 0; overflow: visible; padding-bottom: 0; }
+  .video-create-workspace { flex: 0 0 auto; }
+  .video-platform-content-scroll { min-height: 0; }
+  .video-create-footer { position: sticky; right: auto; bottom: 0; left: auto; }
+}
 /* —— 排版系统 v2 试点:共享类在本页的覆盖(全量落地时上移 styles.css)—— */
 .info-box { font-size: var(--fs-body); line-height: var(--lh-base); }
 .helper { color: var(--text-tertiary); font-size: var(--fs-body-sm); line-height: var(--lh-base); }

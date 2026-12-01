@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { ElAlert, ElButton, ElMessageBox } from 'element-plus'
+import { ElAlert, ElButton } from 'element-plus'
 import 'element-plus/es/components/alert/style/css'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/message-box/style/css'
@@ -39,7 +39,6 @@ const dragUpload = ref(false)
 const uploadProgress = ref(0)
 const receipt = ref<UploadReceipt | null>(null)
 const error = ref('')
-const softLimit = 2 * 1024 ** 3
 const supportedMediaExtensions = new Set(['.mp4', '.mov', '.mkv', '.webm', '.mp3', '.m4a', '.wav'])
 // 与后端 video_publishing._VIDEO_SUFFIXES 保持一致：发布页只接受视频文件。
 const supportedVideoExtensions = new Set(['.mp4', '.mov', '.mkv', '.webm'])
@@ -82,22 +81,9 @@ async function selectOriginalMedia(): Promise<void> {
   error.value = ''
   emit('busyChange', true)
   try {
-    let result: CollectionMediaSelectResult = props.publishTarget
+    const result: CollectionMediaSelectResult = props.publishTarget
       ? await api.selectLocalVideo()
-      : await api.selectCollectionMedia(false)
-    if (!props.publishTarget && result.overLimit) {
-      // 超过 2 GB 软上限：先确认，再带着确认状态重新选择原文件。
-      try {
-        await ElMessageBox.confirm(
-          `文件大小为 ${formatSize(result.sizeBytes ?? 0)}，超过 2 GB 软上限。原文件不会被复制或移动，确定继续吗？`,
-          '确认导入大文件',
-          { confirmButtonText: '继续导入', cancelButtonText: '取消', type: 'warning', distinguishCancelAndClose: true },
-        )
-      } catch {
-        return
-      }
-      result = await api.selectCollectionMedia(true)
-    }
+      : await api.selectCollectionMedia()
     if (!result.source) return
     await applyReceipt(result.source)
   } catch (cause) {
@@ -171,20 +157,7 @@ async function onDrop(event: DragEvent): Promise<void> {
   error.value = ''
   emit('busyChange', true)
   try {
-    let confirmOverLimit = false
-    if (file.size > softLimit) {
-      try {
-        await ElMessageBox.confirm(
-          `文件大小为 ${formatSize(file.size)}，超过 2 GB 软上限。文件会上传到本机暂存区，原文件不会被移动或删除。确定继续吗？`,
-          '确认上传大文件',
-          { confirmButtonText: '继续上传', cancelButtonText: '取消', type: 'warning', distinguishCancelAndClose: true },
-        )
-      } catch {
-        return
-      }
-      confirmOverLimit = true
-    }
-    const next = await api.uploadMedia(file, confirmOverLimit, (percent) => {
+    const next = await api.uploadMedia(file, (percent) => {
       uploadProgress.value = percent
     })
     await applyReceipt(next, file)
@@ -276,7 +249,6 @@ watch(() => props.resetToken, () => {
       <span :title="receipt.sourcePath"><strong>{{ receipt.filename }}</strong> · {{ receipt.detectedMediaType === 'audio' ? '音频' : '视频' }} · {{ formatSize(receipt.sizeBytes) }}</span>
       <ElButton text class="text-button" native-type="button" :disabled="busy || disabled" @click.stop="forgetReceipt">移除</ElButton>
     </div>
-    <p v-if="!publishTarget" class="field-note">2 GB 为软上限；超过后会先确认，再由本机处理。原文件不会被移动或删除。</p>
     <ElAlert v-if="error" class="info-box form-error" type="error" :closable="false" :title="error" />
   </div>
 </template>

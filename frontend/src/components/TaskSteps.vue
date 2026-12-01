@@ -21,10 +21,16 @@ const emit = defineEmits<{
   (event: 'retry', stepId: string, ocrAction?: 'continue' | 'restart', transcriptionAuthorized?: boolean, downloadQuality?: '720p', knowledgeCardCliAuthorized?: boolean, textAiCliAuthorized?: boolean): void
   (event: 'skip', stepId: string): void
   (event: 'reauthorize-comments', stepId: string, artifactId: string): void
+  (event: 'reconfigure-comments', stepId: string, input: { sort_order: 'likes_desc' | 'time_desc' | 'time_asc'; include_replies: boolean; reanalyze_comments: boolean }): void
   (event: 'view-model-runs'): void
 }>()
 const authorizeUpdatedComments = ref(false)
 const retryApprovedStepId = ref('')
+const commentSettingsDialog = ref<HTMLDialogElement | null>(null)
+const commentSettingsStepId = ref('')
+const commentSortOrder = ref<CommentCollectionState['sort_order']>('likes_desc')
+const commentIncludeReplies = ref(false)
+const commentReanalyze = ref(false)
 const currentTime = ref(Date.now())
 let downloadClock: ReturnType<typeof setInterval> | undefined
 watch(
@@ -78,7 +84,7 @@ function stepStatusLabel(step: TaskStep, task: TaskRecord): string {
 
 function stepLabel(step: TaskStep): string {
   if (isDoubaoTextAiStep(step)) {
-    return `${stepLabels[step.kind]} · 豆包 CLI`
+    return `${stepLabels[step.kind]} · 豆包`
   }
   return stepLabels[step.kind] ?? step.kind
 }
@@ -100,7 +106,7 @@ function isDoubaoTextAiStep(step: TaskStep): boolean {
 
 function stepMessage(step: TaskStep): string | null {
   if (isDoubaoTextAiStep(step) && step.status === 'running') {
-    return '豆包 CLI 正在处理本步骤…'
+    return '豆包正在处理本步骤…'
   }
   if (step.kind === 'ocr' && step.status === 'awaiting_authorization') return '关键帧已生成，继续后将发送给云端模型识别。'
   return step.message
@@ -231,6 +237,55 @@ function canContinueFirstAnalysis(step: TaskStep): boolean {
     && Boolean(latestCommentNote(props.artifacts))
 }
 
+function canReconfigureComments(step: TaskStep, task: TaskRecord): boolean {
+  const analysis = task.steps.find((candidate) => candidate.kind === 'analyze_comments')
+  const idleCommentStatuses = ['completed', 'partial', 'failed', 'interrupted', 'blocked'].includes(step.status)
+    || (step.status === 'queued' && ['queued', 'running'].includes(task.status))
+  return step.kind === 'comments'
+    && Boolean(props.commentState)
+    && idleCommentStatuses
+    && task.status !== 'cancelled'
+    && (!analysis || analysis.status !== 'running'
+      && (analysis.status !== 'queued' || step.status === 'queued'))
+}
+
+function commentSettingsChanged(): boolean {
+  const state = props.commentState
+  if (!state) return false
+  return commentSortOrder.value !== state.sort_order
+    || commentIncludeReplies.value !== state.include_replies
+}
+
+function commentScopeChanged(): boolean {
+  const state = props.commentState
+  if (!state) return false
+  return commentIncludeReplies.value !== state.include_replies
+}
+
+function openCommentSettings(stepId: string): void {
+  const state = props.commentState
+  if (!state) return
+  commentSettingsStepId.value = stepId
+  commentSortOrder.value = state.sort_order
+  commentIncludeReplies.value = state.include_replies
+  commentReanalyze.value = false
+  commentSettingsDialog.value?.showModal()
+}
+
+function closeCommentSettings(): void {
+  if (commentSettingsDialog.value?.open) commentSettingsDialog.value.close()
+}
+
+function submitCommentSettings(): void {
+  if (props.busy || !commentSettingsStepId.value || !commentSettingsChanged()) return
+  emit('reconfigure-comments', commentSettingsStepId.value, {
+    sort_order: commentSortOrder.value,
+    include_replies: commentIncludeReplies.value,
+    reanalyze_comments: commentReanalyze.value,
+  })
+  closeCommentSettings()
+}
+
 function retryAnalysis(stepId: string): void {
   retryApprovedStepId.value = ''
   emit('retry', stepId, undefined, false, undefined, false, props.textAiExecution === 'doubao_cli')
@@ -254,7 +309,7 @@ function retryAnalysisHelp(step: TaskStep): string {
   const messages: string[] = []
   if (step.kind === 'analyze_structure') {
     if (isDoubaoTextAiStep(step)) {
-      messages.push('将使用豆包 CLI 重新发送本步骤选择的转写与 OCR 文本；实际用量和费用未知。')
+      messages.push('将使用豆包重新发送本步骤选择的转写与 OCR 文本；实际用量和费用未知。')
     } else {
       const consent = stepConsent(step)
       const model = consent ? `${consent.provider_id} · ${consent.model_id}` : '原授权模型'
@@ -270,8 +325,8 @@ function retryAnalysisHelp(step: TaskStep): string {
   }
   if (isDoubaoTextAiStep(step)) {
     messages.push(step.status === 'partial'
-      ? '未调用的评论批次将由豆包 CLI 继续处理；实际用量和费用未知。'
-      : '将使用豆包 CLI 重新发送本步骤的评论资料；实际用量和费用未知。')
+      ? '未调用的评论批次将由豆包继续处理；实际用量和费用未知。'
+      : '将使用豆包重新发送本步骤的评论资料；实际用量和费用未知。')
   } else {
     messages.push(step.status === 'partial'
       ? `未调用的评论批次将由 ${analysisModel(props.consents)} 继续处理；费用未知。`
@@ -338,6 +393,10 @@ function authorizeComments(stepId: string, artifactId: string): void {
           </p>
           <p v-if="step.kind === 'analyze_comments' && step.status === 'running'" class="helper">取消不能立即中断当前云端请求；单次连接或读取等待上限为 10 分钟，并非整个步骤的总耗时上限。</p>
           <p v-if="step.kind === 'comments' && commentState?.stop_reason && (step.status === 'partial' || commentState.stop_reason.includes('楼中楼'))" class="task-step-message">已保存 {{ commentState.collected_count }} 条，{{ commentState.page_count }} 页。{{ step.status === 'partial' ? '停止原因' : '采集提示' }}：{{ commentState.stop_reason }}</p>
+          <div v-if="canReconfigureComments(step, task)" class="task-step-actions comment-settings-action">
+            <p>可调整评论排序或是否采集楼中楼；任务其他步骤会继续执行。</p>
+            <button class="button button-secondary button-small" type="button" :disabled="busy" @click="openCommentSettings(step.id)">调整评论设置并再次处理</button>
+          </div>
           <dl class="task-step-artifacts">
             <div><dt>前置步骤</dt><dd>{{ dependencyNames(step.depends_on, task) }}</dd></div>
             <div v-if="inputArtifactIds(step).length"><dt>输入产物</dt><dd>{{ artifactNames(inputArtifactIds(step), artifacts) }}</dd></div>
@@ -395,12 +454,12 @@ function authorizeComments(stepId: string, artifactId: string): void {
             </button>
           </div>
           <div v-if="canRetryModelStep(step, task)" class="task-step-actions">
-            <p v-if="isDoubaoTextAiStep(step) && step.kind === 'analyze_structure'">将使用豆包 CLI 重新发送本步骤选择的转写与 OCR 文本；实际用量和费用未知，已有分析产物会保留。</p>
-            <p v-else-if="isDoubaoTextAiStep(step)">会先复用与当前输入和豆包 CLI 版本相符的已保存响应；没有可用响应时会按本步骤重新发送评论、口播正文或风格资料。费用和 Token 用量未知；已保存的分析结果和稿件会保留。</p>
+            <p v-if="isDoubaoTextAiStep(step) && step.kind === 'analyze_structure'">将使用豆包重新发送本步骤选择的转写与 OCR 文本；实际用量和费用未知，已有分析产物会保留。</p>
+            <p v-else-if="isDoubaoTextAiStep(step)">会先复用与当前输入和豆包版本相符的已保存响应；没有可用响应时会按本步骤重新发送评论、口播正文或风格资料。费用和 Token 用量未知；已保存的分析结果和稿件会保留。</p>
             <p v-else-if="step.kind === 'knowledge_cards'">会先复用与当前口播稿、提示词和模型相符的已保存响应；没有可用响应时才请求模型，可能产生费用。中断前已保存的卡片会保留。</p>
             <p v-else-if="step.kind === 'analyze_structure'">将使用已保存的转写和画面文字重新调用当前文本模型，可能产生费用；已有分析产物会保留。</p>
             <p v-else>将按原任务选择的文案风格重新调用当前文本模型，可能产生费用；已有口播稿会保留。</p>
-            <label class="consent-check"><input type="checkbox" :checked="retryApprovedStepId === step.id" :disabled="busy" @change="retryApprovedStepId = ($event.target as HTMLInputElement).checked ? step.id : ''" /> {{ isDoubaoTextAiStep(step) ? '我确认允许豆包 CLI 在没有可复用结果时重新处理本步骤材料。' : step.kind === 'knowledge_cards' ? '我已了解没有可复用响应时会重新调用云端模型，并可能产生额外费用。' : '我已了解本次重试会重新调用云端模型，并可能产生额外费用。' }}</label>
+            <label class="consent-check"><input type="checkbox" :checked="retryApprovedStepId === step.id" :disabled="busy" @change="retryApprovedStepId = ($event.target as HTMLInputElement).checked ? step.id : ''" /> {{ isDoubaoTextAiStep(step) ? '我确认允许豆包在没有可复用结果时重新处理本步骤材料。' : step.kind === 'knowledge_cards' ? '我已了解没有可复用响应时会重新调用云端模型，并可能产生额外费用。' : '我已了解本次重试会重新调用云端模型，并可能产生额外费用。' }}</label>
             <button class="button button-secondary button-small" type="button" :disabled="busy || retryApprovedStepId !== step.id" @click="retryModelStep(step.id)">
               {{ busy ? '正在提交…' : step.kind === 'knowledge_cards' ? '确认并重新生成知识卡' : step.kind === 'analyze_structure' ? '确认并重新分析内容结构' : '确认并重新生成口播稿' }}
             </button>
@@ -415,9 +474,9 @@ function authorizeComments(stepId: string, artifactId: string): void {
             </div>
           </div>
           <div v-if="canContinueFirstAnalysis(step)" class="task-step-actions">
-            <p v-if="isDoubaoTextAiStep(step)">尚未发送评论；豆包 CLI 将筛选已保存的评论，实际用量和费用未知。</p>
+            <p v-if="isDoubaoTextAiStep(step)">尚未发送评论；豆包将筛选已保存的评论，实际用量和费用未知。</p>
             <p v-else>尚未发送评论；将使用创建任务时已授权的模型筛选已保存的评论。</p>
-            <label v-if="isDoubaoTextAiStep(step)" class="consent-check"><input type="checkbox" :checked="retryApprovedStepId === step.id" :disabled="busy" @change="retryApprovedStepId = ($event.target as HTMLInputElement).checked ? step.id : ''" /> 我确认将评论资料发送给豆包 CLI。</label>
+            <label v-if="isDoubaoTextAiStep(step)" class="consent-check"><input type="checkbox" :checked="retryApprovedStepId === step.id" :disabled="busy" @change="retryApprovedStepId = ($event.target as HTMLInputElement).checked ? step.id : ''" /> 我确认将评论资料发送给豆包。</label>
             <button class="button button-secondary button-small" type="button" :disabled="busy || (isDoubaoTextAiStep(step) && retryApprovedStepId !== step.id)" @click="isDoubaoTextAiStep(step) ? retryAnalysis(step.id) : emit('retry', step.id)">继续筛选已采集评论</button>
           </div>
           <div v-else-if="step.kind === 'analyze_comments' && step.error_code === 'comments_analysis_stale' && !['queued', 'running'].includes(task.status) && latestCommentNote(artifacts)" class="task-step-actions">
@@ -429,4 +488,71 @@ function authorizeComments(stepId: string, artifactId: string): void {
       </details>
     </li>
   </ol>
+  <dialog ref="commentSettingsDialog" class="comment-reconfigure-dialog" aria-labelledby="comment-settings-title" @click.self="closeCommentSettings()" @cancel.prevent="closeCommentSettings()">
+    <form class="comment-reconfigure-form" @submit.prevent="submitCommentSettings()">
+      <div class="comment-reconfigure-head">
+        <div>
+          <h2 id="comment-settings-title">调整公开评论采集设置</h2>
+          <p>只重新处理评论相关步骤；视频下载、转写和 OCR 结果会保留。</p>
+        </div>
+        <button class="text-button comment-dialog-close" type="button" aria-label="关闭" @click="closeCommentSettings()">×</button>
+      </div>
+      <label class="comment-setting-field">
+        <span>评论排序</span>
+        <select v-model="commentSortOrder" class="select-control">
+          <option value="likes_desc">按点赞数从高到低</option>
+          <option value="time_desc">按发布时间从新到旧</option>
+          <option value="time_asc">按发布时间从旧到新</option>
+        </select>
+      </label>
+      <label class="comment-setting-toggle">
+        <input v-model="commentIncludeReplies" type="checkbox" />
+        <span>同时采集楼中楼回复</span>
+      </label>
+      <div class="comment-reconfigure-note" role="status">
+        <template v-if="commentScopeChanged()">采集范围变化后，会按新范围重新采集评论并更新当前任务的评论列表。历史评论资料文件和已生成分析会保留。</template>
+        <template v-else>仅修改排序时，会直接按已保存的评论重新生成资料，不会再次请求平台。</template>
+      </div>
+      <div v-if="task.steps.some((step) => step.kind === 'analyze_comments')" class="comment-reanalyze-block">
+        <label class="comment-setting-toggle">
+          <input v-model="commentReanalyze" type="checkbox" />
+          <span>评论更新后，自动重新筛选</span>
+        </label>
+        <p v-if="commentReanalyze" class="comment-reanalyze-warning">
+          <template v-if="textAiExecution === 'doubao_cli'">将把更新后的评论资料发送给豆包；实际用量和费用未知。</template>
+          <template v-else>将把更新后的评论资料发送给原任务的云端文本模型，可能产生费用。</template>
+        </p>
+        <p v-else class="comment-reanalyze-warning">未勾选时只更新评论资料；筛选步骤会等待你之后确认是否重新分析。</p>
+      </div>
+      <div class="comment-reconfigure-actions">
+        <button class="button button-secondary button-small" type="button" @click="closeCommentSettings()">取消</button>
+        <button class="button button-small" type="submit" :disabled="busy || !commentSettingsChanged()">
+          {{ commentScopeChanged() ? '保存并重新采集评论' : '保存设置并更新资料' }}
+        </button>
+      </div>
+    </form>
+  </dialog>
 </template>
+
+<style scoped>
+.comment-settings-action { padding-top: 10px; border-top: 1px solid var(--line); }
+.comment-reconfigure-dialog { width: min(520px, calc(100vw - 28px)); max-height: min(86dvh, 680px); padding: 0; overflow: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--paper); color: var(--ink); box-shadow: 0 18px 56px rgba(31, 35, 41, .2); }
+.comment-reconfigure-dialog::backdrop { background: rgba(31, 35, 41, .38); }
+.comment-reconfigure-form { display: grid; gap: 18px; padding: 22px; }
+.comment-reconfigure-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+.comment-reconfigure-head h2 { margin: 0; font-size: 18px; line-height: 1.4; }
+.comment-reconfigure-head p, .comment-reanalyze-warning { margin: 5px 0 0; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.comment-dialog-close { min-width: 30px; font-size: 22px; line-height: 1; }
+.comment-setting-field { display: grid; gap: 7px; color: var(--ink); font-size: 13px; font-weight: 600; }
+.comment-setting-field select { width: 100%; min-height: 38px; padding: 0 10px; font-size: 13px; }
+.comment-setting-toggle { display: flex; align-items: flex-start; gap: 9px; color: var(--ink); font-size: 13px; line-height: 1.55; cursor: pointer; }
+.comment-setting-toggle input { margin: 3px 0 0; accent-color: var(--pine); }
+.comment-reconfigure-note { padding: 11px 12px; border: 1px solid var(--accent-line); border-radius: 7px; background: var(--pine-soft); color: var(--muted); font-size: 12px; line-height: 1.6; }
+.comment-reanalyze-block { display: grid; gap: 5px; padding-top: 14px; border-top: 1px solid var(--line); }
+.comment-reconfigure-actions { display: flex; justify-content: flex-end; gap: 9px; padding-top: 4px; }
+@media (max-width: 560px) {
+  .comment-reconfigure-form { gap: 15px; padding: 17px; }
+  .comment-reconfigure-head h2 { font-size: 16px; }
+  .comment-reconfigure-actions { flex-wrap: wrap; }
+}
+</style>

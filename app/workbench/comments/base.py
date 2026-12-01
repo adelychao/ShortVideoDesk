@@ -31,15 +31,20 @@ def adapter_for(
     *,
     cookies: list[dict[str, object]] | None = None,
     authenticated: bool = False,
+    include_replies: bool = False,
 ) -> CommentAdapter:
     if platform == "douyin":
         from .douyin import DouyinCommentAdapter
 
-        return DouyinCommentAdapter(cookies=cookies, authenticated=authenticated)
+        return DouyinCommentAdapter(
+            cookies=cookies, authenticated=authenticated, include_replies=include_replies
+        )
     if platform == "bilibili":
         from .bilibili import BilibiliCommentAdapter
 
-        return BilibiliCommentAdapter(cookies=cookies, authenticated=authenticated)
+        return BilibiliCommentAdapter(
+            cookies=cookies, authenticated=authenticated, include_replies=include_replies
+        )
     raise CommentAdapterError("comments_unsupported", "当前只支持抖音和 B 站公开评论。")
 
 

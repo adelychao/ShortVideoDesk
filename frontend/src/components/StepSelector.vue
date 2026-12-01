@@ -64,17 +64,20 @@ const commentsSupported = computed(() => (
 ))
 
 const options = computed<StepOption[]>(() => [
-  { kind: 'download', title: '下载视频与封面', description: '保存经身份核对和完整解码校验的视频及封面。', available: props.sourceKind === 'url' },
+  { kind: 'download', title: '素材下载', description: '保存经身份核对和完整解码校验的视频及封面。', available: props.sourceKind === 'url' },
   { kind: 'import', title: '导入本地媒体', description: '复制本机视频或音频到所选归档目录。', available: props.sourceKind === 'file' },
   { kind: 'transcribe', title: '语音转文字', description: '可选择本地或云端语音转写。', available: props.asrModelConfigured ?? props.modelConfigured },
   { kind: 'ocr', title: '字幕 OCR 与校对', description: '识别视频画面中的文字，可选择本地或云端方式。', available: (props.imageModelConfigured ?? props.textModelConfigured ?? props.modelConfigured) && props.mediaType !== 'audio', dependency: '需要视频画面' },
-  { kind: 'comments', title: '采集公开评论', description: '逐页采集公开主评论；默认不获取楼中楼回复。', available: commentsSupported.value, dependency: '同时需要下载素材' },
+  { kind: 'comments', title: '采集公开评论', description: '逐页采集公开评论；可在设置中选择是否采集楼中楼回复。', available: commentsSupported.value, dependency: '同时需要下载素材' },
   { kind: 'analyze_comments', title: '筛选评论', description: '按真实点赞数排序已采集评论，再由云端模型或本机豆包分析并精选。', available: (props.textAiExecution === 'doubao_cli' || (props.textModelConfigured ?? props.modelConfigured)) && commentsSupported.value, dependency: '需要评论采集' },
-  { kind: 'knowledge_cards', title: '生成知识卡片', description: '可使用云端模型 API 或本机豆包 CLI；新卡片会等待人工审核，不自动写入 Vault。', available: true, dependency: '需要转写' },
+  { kind: 'knowledge_cards', title: '生成知识卡片', description: '可使用云端模型 API 或本机豆包；新卡片会等待人工审核，不自动写入 Vault。', available: true, dependency: '需要转写' },
   { kind: 'generate_scripts', title: '生成多版口播稿', description: '根据最终识别文案和所选风格模板生成可编辑草稿。', available: props.textAiExecution === 'doubao_cli' || (props.textModelConfigured ?? props.modelConfigured), dependency: '需要转写' },
   { kind: 'write_obsidian', title: '保存到知识库', description: '将选中的 Markdown 写入你指定的目录。', available: false, dependency: '需要生成 Markdown' },
 ])
-const selectableOptions = computed(() => options.value.filter((option) => option.kind !== 'download' && option.kind !== 'import'))
+const selectableOptions = computed(() => options.value.filter((option) => (
+  option.kind !== 'import'
+  && !(props.sourceKind === 'file' && ['download', 'comments', 'analyze_comments'].includes(option.kind))
+)))
 
 function optionHelpText(option: StepOption): string {
   if (option.kind === 'transcribe' && props.transcriptionSummary) return props.transcriptionSummary
@@ -143,11 +146,11 @@ function toggle(kind: StepKind, event: Event): void {
       <div v-for="option in selectableOptions" :key="option.kind" class="option-card"
         :class="{
           'is-selected': props.modelValue.includes(option.kind),
-          'is-disabled': !option.available,
+          'is-disabled': !option.available || option.kind === 'download',
           'has-style-options': option.kind === 'generate_scripts' && props.modelValue.includes('generate_scripts'),
         }">
         <input :id="`step-${option.kind}`" type="checkbox" :checked="props.modelValue.includes(option.kind)"
-          :disabled="!option.available" :aria-describedby="`step-${option.kind}-help`" @change="toggle(option.kind, $event)" />
+          :disabled="!option.available || option.kind === 'download'" :aria-describedby="`step-${option.kind}-help`" @change="toggle(option.kind, $event)" />
         <label class="option-main" :for="`step-${option.kind}`">
           <span class="option-title">{{ option.title }}</span>
           <span :id="`step-${option.kind}-help`" class="option-desc" :title="option.description">
@@ -179,7 +182,7 @@ function toggle(kind: StepKind, event: Event): void {
         </section>
       </div>
     </div>
-    <p class="helper dependency-note">评论筛选需要评论，结构、知识卡和口播稿需要转写。归档资料会自动加入本地全文检索。</p>
+    <p class="helper dependency-note">{{ props.sourceKind === 'file' ? '结构、知识卡和口播稿需要转写。归档资料会自动加入本地全文检索。' : '评论筛选需要评论，结构、知识卡和口播稿需要转写。归档资料会自动加入本地全文检索。' }}</p>
     <p v-if="!(props.textModelConfigured ?? props.modelConfigured) || !(props.asrModelConfigured ?? props.modelConfigured)" class="helper dependency-note">云端步骤需先在设置中配置相应模型 ID 和服务商 API Key。</p>
   </div>
 </template>

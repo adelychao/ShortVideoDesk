@@ -12,7 +12,6 @@ from pathlib import Path
 
 from .database import Database
 from .steps.import_media import (
-    MAX_SOFT_LIMIT_BYTES,
     _ALLOWED_EXTENSIONS,
     _validate_media_header,
 )
@@ -30,31 +29,18 @@ class CollectionMediaError(ValueError):
         code: str,
         message: str,
         status_code: int = 422,
-        *,
-        size_bytes: int | None = None,
     ) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
         self.status_code = status_code
-        self.size_bytes = size_bytes
-
-
-def _format_size(size: int) -> str:
-    if size < 1024 ** 3:
-        return f"{size / 1024 ** 2:.1f} MB"
-    return f"{size / 1024 ** 3:.2f} GB"
 
 
 def register_collection_media_source(
     database: Database,
     path: Path,
-    *,
-    confirm_over_limit: bool = False,
 ) -> dict[str, object]:
     """Validate a local media file in place and record its original path."""
-    if not isinstance(confirm_over_limit, bool):
-        raise CollectionMediaError("invalid", "大文件确认状态无效。")
     try:
         if not path.is_absolute() or _has_reparse_point(path) or not path.is_file():
             raise ValueError("invalid file")
@@ -68,13 +54,6 @@ def register_collection_media_source(
         digest, size = _hash_upload(path)
         if size <= 0:
             raise ValueError("empty media")
-        if size > MAX_SOFT_LIMIT_BYTES and not confirm_over_limit:
-            raise CollectionMediaError(
-                "over_limit",
-                f"文件大小为 {_format_size(size)}，超过 2 GB 软上限，请确认后重新选择。",
-                409,
-                size_bytes=size,
-            )
         mtime = path.stat().st_mtime_ns
     except CollectionMediaError:
         raise
@@ -89,7 +68,8 @@ def register_collection_media_source(
     with database.transaction(write=True) as connection:
         connection.execute(
             "INSERT INTO collection_media_sources VALUES (?, ?, ?, ?, ?, ?, ?)",
-            (source_id, str(path), filename, size, digest, mtime, int(confirm_over_limit)),
+            # confirmed_over_limit 列是已废弃的 2 GB 软上限确认位，保留以兼容历史库，固定写 0。zhw 2026-12-01 08:25:44
+            (source_id, str(path), filename, size, digest, mtime, 0),
         )
     return collection_media_source_payload(
         get_collection_media_source(database, source_id)
@@ -131,7 +111,6 @@ def get_collection_media_source(
         int(row["size_bytes"]),
         str(row["sha256"]),
         media_type,
-        bool(row["confirmed_over_limit"]),
         path,
     )
 

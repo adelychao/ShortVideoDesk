@@ -149,7 +149,7 @@ async function openWorkbench(account: VideoPublishAccount): Promise<void> {
   busy.value = account.id; error.value = ''
   try {
     await api.openVideoPublishAccountWorkbench(account.id)
-  } catch (cause) { error.value = errorText(cause) }
+  } catch (cause) { error.value = errorText(cause); await refreshAccounts() }
   finally { busy.value = '' }
 }
 async function add(): Promise<void> {
